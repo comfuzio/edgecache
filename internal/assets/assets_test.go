@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"edgecache/internal/cache"
-	"edgecache/internal/config"
+	"github.com/comfuzio/edgecache/internal/cache"
+	"github.com/comfuzio/edgecache/internal/config"
 )
 
 func newAssets(t *testing.T, facade bool) *Assets {

@@ -36,9 +36,9 @@ import (
 	"syscall"
 	"time"
 
-	"edgecache/internal/cache"
-	"edgecache/internal/config"
-	"edgecache/internal/flight"
+	"github.com/comfuzio/edgecache/internal/cache"
+	"github.com/comfuzio/edgecache/internal/config"
+	"github.com/comfuzio/edgecache/internal/flight"
 )
 
 const (

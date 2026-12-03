@@ -14,8 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"edgecache/internal/config"
-	"edgecache/internal/proxy"
+	"github.com/comfuzio/edgecache/internal/config"
+	"github.com/comfuzio/edgecache/internal/proxy"
 )
 
 var ErrBusy = errors.New("a warm-up is already running")
@@ -39,7 +39,11 @@ type Warmer struct {
 }
 
 func New(cfg *config.Config, p *proxy.Proxy, log *slog.Logger) *Warmer {
-	return &Warmer{cfg: cfg.Warm, p: p, scheme: cfg.SiteScheme, host: cfg.SiteHost, log: log}
+	wc := cfg.Warm
+	if !cfg.Cache.Enabled {
+		wc.Enabled, wc.RefreshAhead = false, false // nothing to warm in pass-through mode
+	}
+	return &Warmer{cfg: wc, p: p, scheme: cfg.SiteScheme, host: cfg.SiteHost, log: log}
 }
 
 func (w *Warmer) Last() *RunInfo { return w.last.Load() }

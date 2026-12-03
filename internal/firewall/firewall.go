@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"edgecache/internal/config"
+	"github.com/comfuzio/edgecache/internal/config"
 )
 
 type Decision struct {
@@ -33,23 +33,30 @@ var reasons = []string{
 }
 
 type Firewall struct {
-	cfg          config.FirewallConfig
-	allow, deny  []netip.Prefix
-	trusted      []netip.Prefix
-	cf           atomic.Pointer[[]netip.Prefix]
-	hosts        map[string]bool
-	methods      map[string]bool
-	blockPaths   []string
-	blockUAs     []string
-	limiter      *limiter
-	blocked      map[string]*atomic.Int64
-	passed       atomic.Int64
+	cfg         config.FirewallConfig
+	allow, deny []netip.Prefix
+	trusted     []netip.Prefix
+	cf          atomic.Pointer[[]netip.Prefix]
+	hosts       map[string]bool
+	methods     map[string]bool
+	blockPaths  []string
+	blockUAs    []string
+	limiter     *limiter
+	blocked     map[string]*atomic.Int64
+	passed      atomic.Int64
+	logOnly     bool
+	logWindow   atomic.Int64
+	logCount    atomic.Int64
+
+	// Logf receives "would block" lines in log mode.
+	Logf         func(msg string, args ...any)
 	cfRefreshURL [2]string
 }
 
 func New(cfg config.FirewallConfig, allowedHosts []string) (*Firewall, error) {
 	f := &Firewall{
 		cfg:          cfg,
+		logOnly:      strings.EqualFold(cfg.Mode, "log"),
 		hosts:        map[string]bool{},
 		methods:      map[string]bool{},
 		blocked:      map[string]*atomic.Int64{},
@@ -91,10 +98,33 @@ func New(cfg config.FirewallConfig, allowedHosts []string) (*Firewall, error) {
 	return f, nil
 }
 
-func (f *Firewall) block(d Decision, status int, reason string) Decision {
-	d.Allowed, d.Status, d.Reason = false, status, reason
+func (f *Firewall) block(r *http.Request, d Decision, status int, reason string) Decision {
 	f.blocked[reason].Add(1)
+	if f.logOnly {
+		f.wouldBlock(r, d, status, reason)
+		d.Allowed, d.Reason = true, "would_block:"+reason
+		f.passed.Add(1)
+		return d
+	}
+	d.Allowed, d.Status, d.Reason = false, status, reason
 	return d
+}
+
+// wouldBlock logs a request that log mode let through, at most 20 a second
+// so an attack cannot flood the logs.
+func (f *Firewall) wouldBlock(r *http.Request, d Decision, status int, reason string) {
+	if f.Logf == nil {
+		return
+	}
+	now := time.Now().Unix()
+	if w := f.logWindow.Load(); w != now && f.logWindow.CompareAndSwap(w, now) {
+		f.logCount.Store(0)
+	}
+	if f.logCount.Add(1) > 20 {
+		return
+	}
+	f.Logf("firewall would block", "reason", reason, "status", status, "ip", d.ClientIP.String(),
+		"method", r.Method, "host", r.Host, "path", r.URL.Path, "ua", r.UserAgent())
 }
 
 // Check runs every rule in order, cheapest first.
@@ -102,7 +132,7 @@ func (f *Firewall) Check(r *http.Request) Decision {
 	var d Decision
 	ap, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil {
-		return f.block(d, http.StatusForbidden, "bad_peer")
+		return f.block(r, d, http.StatusForbidden, "bad_peer")
 	}
 	peer := ap.Addr().Unmap()
 	d.ClientIP, d.Proto = peer, "http"
@@ -126,36 +156,36 @@ func (f *Firewall) Check(r *http.Request) Decision {
 	}
 
 	if contains(f.deny, d.ClientIP) || contains(f.deny, peer) {
-		return f.block(d, http.StatusForbidden, "deny")
+		return f.block(r, d, http.StatusForbidden, "deny")
 	}
 	if f.cfg.CloudflareOnly && !cfPeer {
-		return f.block(d, http.StatusForbidden, "not_cloudflare")
+		return f.block(r, d, http.StatusForbidden, "not_cloudflare")
 	}
 	if len(f.allow) > 0 && !contains(f.allow, d.ClientIP) {
-		return f.block(d, http.StatusForbidden, "not_allowed")
+		return f.block(r, d, http.StatusForbidden, "not_allowed")
 	}
 	if len(f.hosts) > 0 && !f.hosts[hostOnly(r.Host)] {
-		return f.block(d, http.StatusMisdirectedRequest, "bad_host")
+		return f.block(r, d, http.StatusMisdirectedRequest, "bad_host")
 	}
 	if len(f.methods) > 0 && !f.methods[r.Method] {
-		return f.block(d, http.StatusMethodNotAllowed, "method")
+		return f.block(r, d, http.StatusMethodNotAllowed, "method")
 	}
 	if f.cfg.MaxURLLength > 0 && len(r.RequestURI) > f.cfg.MaxURLLength {
-		return f.block(d, http.StatusRequestURITooLong, "uri_too_long")
+		return f.block(r, d, http.StatusRequestURITooLong, "uri_too_long")
 	}
 	if status, reason := f.checkPath(r.URL.Path); status != 0 {
-		return f.block(d, status, reason)
+		return f.block(r, d, status, reason)
 	}
 	if len(f.blockUAs) > 0 {
 		ua := strings.ToLower(r.UserAgent())
 		for _, b := range f.blockUAs {
 			if strings.Contains(ua, b) {
-				return f.block(d, http.StatusForbidden, "bad_bot")
+				return f.block(r, d, http.StatusForbidden, "bad_bot")
 			}
 		}
 	}
 	if f.limiter != nil && !f.limiter.allow(d.ClientIP, time.Now()) {
-		return f.block(d, http.StatusTooManyRequests, "rate_limit")
+		return f.block(r, d, http.StatusTooManyRequests, "rate_limit")
 	}
 	d.Allowed = true
 	f.passed.Add(1)
@@ -219,13 +249,14 @@ func cfScheme(r *http.Request, fallback string) string {
 }
 
 type Stats struct {
+	Mode     string           `json:"mode"`
 	Passed   int64            `json:"passed"`
 	Blocked  map[string]int64 `json:"blocked"`
 	CFRanges int              `json:"cloudflare_ranges"`
 }
 
 func (f *Firewall) Stats() Stats {
-	s := Stats{Passed: f.passed.Load(), Blocked: map[string]int64{}, CFRanges: len(*f.cf.Load())}
+	s := Stats{Mode: map[bool]string{true: "log", false: "enforce"}[f.logOnly], Passed: f.passed.Load(), Blocked: map[string]int64{}, CFRanges: len(*f.cf.Load())}
 	for k, v := range f.blocked {
 		if n := v.Load(); n > 0 {
 			s.Blocked[k] = n

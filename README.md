@@ -1,127 +1,108 @@
 # EdgeCache
 
-A single Docker container that sits in front of **any** website and makes it
-faster and safer at the same time:
+**A RAM cache and firewall in one small Docker container, in front of any website.**
 
-- **RAM cache.** Pages and static files are served from memory in well under a millisecond.
-- **Warms itself.** It crawls the sitemap on start and every 30 minutes, and re-fetches
-  popular pages just before they expire, so visitors almost never wait for the origin.
-- **Keeps the site up.** If the origin is slow or down, it serves the last good copy
-  (stale-while-revalidate, stale-if-error).
-- **Local copies of outside images.** YouTube, TikTok and social-media thumbnails are
-  stored in our RAM and served from our own domain. An optional click-to-play YouTube
-  facade cuts roughly 500 KB+ of third-party load per embed.
-- **Firewall.** Cloudflare-only mode, allow/deny lists, a per-IP rate limit, scanner and
-  dotfile blocking, a Host allowlist and verified client IPs.
+Point your traffic at EdgeCache instead of your app. It serves pages and static files from
+memory in under a millisecond, keeps itself warm, keeps your site up when the app
+goes down, and stops bad traffic before it reaches your server.
 
-Go standard library only: no third-party dependencies, a static binary and a distroless
-non-root image.
+> **Status: private beta (0.2.x).** In use on a test basis on our own sites. Expect
+> configuration names to settle before 1.0.
+
+## Why
+
+On a simulated CMS site (Docker, same CPU budget for both), from the
+[benchmarks](bench/README.md):
+
+| | Direct to the app | Through EdgeCache |
+|---|---|---|
+| Pages per second, 200 visitors at once | 334 (app maxed out) | **25,411 (76×)** |
+| Median response time | 590 ms | **7 ms** |
+| Bytes per page | 49.7 KB | **16.9 KB (gzip)** |
+| App down for 25 s | 1.9 million errors | **0 errors** |
+| 1,000 visitors on one new page at the same moment | 1,000 app renders | **1 app render** |
+
+How much you gain depends on your site: the slower and more cacheable the pages, the
+bigger the gain. See [What gets cached](docs/caching.md#what-is-never-cached) before
+you expect page speed-ups. Some apps (for example Next.js App Router with nonce CSP)
+mark every page private, and then the gain is protection and static files only.
+
+## Features
+
+- **RAM cache:** a byte-bounded LRU with gzip done once at store time, request
+  coalescing, stale-while-revalidate and stale-if-error.
+- **Safe by default:** logged-in visitors, `Set-Cookie`, `private`/`no-store` and
+  `Vary` responses are never shared. Pages are fetched for the cache as an anonymous
+  visitor, so one visitor can't poison what others get.
+- **Warms itself:** it crawls your sitemap and refreshes popular pages before they
+  expire.
+- **Firewall:** a Cloudflare-only lock, allow/deny lists, a per-IP rate limit, scanner
+  and dotfile blocking, a Host allowlist and verified client IPs. A log-only mode lets
+  you try the rules on a live site first.
+- **Local copies of outside images:** YouTube, TikTok and social-media thumbnails are
+  served from your own domain, with an optional click-to-play YouTube facade. Built so
+  it can't be abused as an open proxy (signed URLs, SSRF-safe).
+- **Admin API:** stats, hottest URLs, purge by URL, prefix or all, and a manual warm-up.
+- **Safe rollout:** `EC_CACHE=false` turns it into a pure pass-through and works as a
+  kill switch; `EC_FIREWALL_MODE=log` only logs what would be blocked.
+- **Small and dependency-free:** Go standard library only, an 18 MB distroless image,
+  runs as non-root on a read-only filesystem.
 
 ## Quick start
 
 ```sh
-docker build -t edgecache .
-docker run -p 80:8080 -p 127.0.0.1:9090:9090 \
-  -e EC_ORIGIN=http://your-app:3000 -e EC_SITE_HOST=example.com \
-  -e EC_ADMIN_TOKEN=... -e EC_ASSETS_SECRET=... edgecache
+docker run -d --name edgecache --read-only --cap-drop ALL \
+  -p 80:8080 -p 127.0.0.1:9090:9090 \
+  -e EC_ORIGIN=http://your-app:3000 \
+  -e EC_SITE_HOST=example.com \
+  -e EC_ADMIN_TOKEN="$(openssl rand -hex 24)" \
+  -e EC_ASSETS_SECRET="$(openssl rand -hex 24)" \
+  hub.virtualmachine.gr/edgecache:latest
+
+curl -sI http://localhost/ -H 'Host: example.com' | grep -i x-cache   # MISS, then HIT
 ```
 
 Every response carries `X-Cache: HIT | MISS | STALE | STALE-ERROR | BYPASS | UNCACHEABLE`.
 
-The cache key includes the visitor's scheme. Behind Cloudflare it is read from
-`CF-Visitor`; behind nginx/NPM, add the proxy to `EC_TRUSTED_PROXIES` so its
-`X-Forwarded-Proto` is believed. If the site is served over plain HTTP only, set
-`EC_SITE_SCHEME=http`. Otherwise the warmer fills `https` keys that visitors never ask for.
+## Documentation
 
-All settings are in [config.example.json](config.example.json) (mount it and set
-`EC_CONFIG`). The most-used ones also exist as `EC_*` environment variables; see
-[internal/config/config.go](internal/config/config.go).
-
-## Request path
-
-```
-visitor ─► firewall ─► /_ec/* asset cache
-                   └─► bypass? (POST, Authorization, session cookie, /admin…) ─► origin
-                   └─► RAM cache ── HIT / STALE (refresh in background)
-                                └── MISS ─► one coalesced origin fetch ─► store ─► serve
-warmer ─► sitemap crawl + refresh-ahead ─► same fetch path
-```
-
-## What is never cached (safety rules)
-
-- Requests with a session-like cookie (`*sess*`, `*sid*`, `*auth*`, `*token*`, WordPress,
-  WooCommerce…), an `Authorization` header, a non-GET method, or a bypass path.
-- Responses with `Set-Cookie`, `Cache-Control: private` or `no-store`, or `Vary` on
-  anything other than `Accept-Encoding`.
-- Pages are fetched for the cache **as an anonymous visitor**: no cookies, only `Accept`,
-  `Accept-Language` and `User-Agent` are forwarded, and `X-Forwarded-*` is set by us. One
-  visitor can't poison the copy others get, and a personal page can't leak.
-- Client `Cache-Control` and `Pragma` are ignored, so pressing reload can't be used to
-  hammer the origin. Tracking parameters (`utm_*`, `fbclid`, …) are dropped from the key.
-
-`aggressive: true` (the default) also caches pages that say `no-cache` or `max-age=0`,
-using `default_ttl` (60s). Most CMSs send those headers on public pages. With
-refresh-ahead the content still updates within about a minute, or instantly through the
-purge API.
-
-## Firewall
-
-| Setting | Effect |
+| | |
 |---|---|
-| `cloudflare_only` | Refuse anything not from Cloudflare's IP ranges (built in, refreshed daily). The origin can no longer be hit directly. |
-| `trusted_proxies` | CIDRs (your nginx/NPM) whose `X-Forwarded-For` is believed, read right to left. |
-| `allow` / `deny` | Client CIDR lists. |
-| `rate_limit_rps` / `_burst` | Token bucket per client IP (IPv6 grouped per /64). 429 when exceeded. |
-| `block_dotfiles`, `block_paths`, `block_user_agents` | `/.env`, `/.git`, `wp-config.php`, scanners → 404/403. |
-| `allowed_hosts` | Other `Host` headers → 421 (no cache-filling with fake hosts). |
+| [Getting started](docs/getting-started.md) | Run it locally in five minutes and read the `X-Cache` header |
+| [Deployment](docs/deployment.md) | Behind Cloudflare, behind nginx/NPM, or direct; sizing; upgrades |
+| [Live rollout](docs/rollout.md) | Step-by-step plan for putting it in front of a production site safely |
+| [Configuration](docs/configuration.md) | Every setting: JSON key, environment variable, default |
+| [Caching](docs/caching.md) | What is cached and for how long, cache keys, warming, purging, making your app cacheable |
+| [Firewall](docs/firewall.md) | Rules, client-IP handling, log mode, tuning |
+| [External images](docs/assets.md) | Local copies of third-party images and the YouTube facade |
+| [Admin API](docs/admin-api.md) | Stats, entries, purge, warm |
+| [Next.js](docs/nextjs.md) | What works today with Next.js App Router, and what it takes to cache pages |
+| [Operations](docs/operations.md) | Monitoring, logs, troubleshooting |
+| [Security model](docs/security.md) | What EdgeCache protects against, and what it doesn't |
+| [Benchmarks](bench/README.md) | Method, full results, caveats, how to rerun |
+| [Changelog](CHANGELOG.md) | |
 
-Spoofed `CF-Connecting-IP` / `X-Forwarded-For` from untrusted peers are ignored and
-stripped before reaching the origin.
-
-## External images (`/_ec/x/`)
-
-HTML pages that are cached have `<img>`, `<source>` and `<video poster>` URLs on
-allowlisted hosts rewritten to `/_ec/x/<signature>/<url>`. That endpoint:
-
-- serves only HMAC-signed URLs, so it is not an open proxy;
-- fetches only `https` on the host allowlist, and only image types (no SVG by default);
-- refuses private, loopback and link-local addresses *after DNS resolution*, which blocks
-  SSRF and DNS rebinding; redirects are re-checked;
-- serves results with `CSP: sandbox` and `nosniff`.
-
-**Videos themselves** (YouTube and TikTok streams) are not proxied. They are signed,
-time-limited and DRM-protected streams, and re-hosting them breaks those platforms'
-terms. The facade gets most of the gain instead: nothing loads from YouTube until the
-visitor clicks play.
-
-## Admin API (port 9090, `Authorization: Bearer $EC_ADMIN_TOKEN`)
+## Building
 
 ```sh
-curl -H "Authorization: Bearer $T" localhost:9090/stats
-curl -H "Authorization: Bearer $T" localhost:9090/entries?limit=20      # hottest URLs
-curl -H "Authorization: Bearer $T" -X POST localhost:9090/purge -d '{"url":"https://example.com/news/1"}'
-curl -H "Authorization: Bearer $T" -X POST localhost:9090/purge -d '{"prefix":"https://example.com/news/"}'
-curl -H "Authorization: Bearer $T" -X POST localhost:9090/purge -d '{"all":true}'
-curl -H "Authorization: Bearer $T" -X POST localhost:9090/warm
-curl localhost:9090/healthz
+go test ./...                                         # unit tests
+docker build -t edgecache .                           # image
+docker compose -f bench/docker-compose.yml up --build --abort-on-container-exit --exit-code-from bench
 ```
 
-## Roadmap (next sessions)
+Requires Go 1.24+ (the image builds with Go 1.27).
 
-1. **E-Arena integration**: compose service in front of `app`, and Studio calls `/purge`
-   on publish (article URL, home, tag and category pages, feeds).
-2. **Brotli** pre-compression next to gzip.
-3. **Dashboard** UI on the admin port: hit ratio, memory, hottest URLs, purge button,
-   blocked requests by reason.
-4. **Smarter firewall**: miss-rate limiting per IP (stops query-string cache-busting),
-   country rules from `CF-IPCountry`, a challenge page, CrowdSec bouncer integration.
-5. **Cookie variants**: optional cache variants per named cookie (theme, language).
-6. **TLS** directly in the container (ACME) for sites not behind Cloudflare or nginx.
-7. **Cluster mode**: several replicas sharing purges (pub/sub), optional disk tier.
-8. **Benchmark against E-Arena's real app** (the synthetic suite is done, see below).
+## Roadmap
 
-## Benchmarks
+1. Vary-aware cache keys, so Next.js App Router pages (`Vary: rsc, next-router-*`) can be cached.
+2. Limit cache misses per client IP (stops cache-busting with random query strings).
+3. Brotli next to gzip.
+4. A dashboard on the admin port.
+5. Country rules from `CF-IPCountry`, a challenge page, a CrowdSec bouncer.
+6. Cache variants per named cookie (theme, language).
+7. Built-in TLS (ACME) for sites not behind Cloudflare or a proxy.
+8. Cluster mode: replicas sharing purges.
 
-On a simulated CMS origin, dynamic pages get **76–89× more throughput and 30–110×
-lower latency**, 66% less bandwidth, and 0 errors during a 25 s origin outage. Full
-results, method and caveats are in [bench/README.md](bench/README.md).
+## License
+
+Proprietary, all rights reserved, for now. A license will be chosen before the repository is made public.

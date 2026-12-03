@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"edgecache/internal/config"
+	"github.com/comfuzio/edgecache/internal/config"
 )
 
 var cacheableStatus = map[int]bool{

@@ -45,11 +45,15 @@ type Config struct {
 	AllowedHosts []string `json:"allowed_hosts"`
 	// PreserveHost sends the visitor's Host header to the origin.
 	PreserveHost bool `json:"preserve_host"`
-	// SecurityHeaders adds nosniff, Referrer-Policy and X-Frame-Options when
-	// the origin did not set them.
-	SecurityHeaders bool     `json:"security_headers"`
-	OriginTimeout   Duration `json:"origin_timeout"`
-	MaxBodyMB       int      `json:"max_body_mb"`
+	// SecurityHeaders adds X-Content-Type-Options: nosniff and
+	// Referrer-Policy when the origin did not set them.
+	SecurityHeaders bool `json:"security_headers"`
+	// FrameOptions, if set ("SAMEORIGIN" or "DENY"), adds X-Frame-Options when
+	// the origin sent neither it nor a CSP frame-ancestors. Off by default:
+	// it breaks pages that are meant to be embedded (widgets, overlays).
+	FrameOptions  string   `json:"frame_options"`
+	OriginTimeout Duration `json:"origin_timeout"`
+	MaxBodyMB     int      `json:"max_body_mb"`
 
 	Cache    CacheConfig    `json:"cache"`
 	Firewall FirewallConfig `json:"firewall"`
@@ -58,8 +62,11 @@ type Config struct {
 }
 
 type CacheConfig struct {
-	MaxMemoryMB int `json:"max_memory_mb"`
-	MaxObjectMB int `json:"max_object_mb"`
+	// Enabled = false turns EdgeCache into a pure pass-through (firewall
+	// only): the safe first step of a live rollout, and an instant kill switch.
+	Enabled     bool `json:"enabled"`
+	MaxMemoryMB int  `json:"max_memory_mb"`
+	MaxObjectMB int  `json:"max_object_mb"`
 	// DefaultTTL applies to pages that do not say how long to keep them.
 	DefaultTTL Duration `json:"default_ttl"`
 	// StaticTTL applies to static files (css, js, images, fonts) that do not say.
@@ -88,6 +95,9 @@ type FirewallConfig struct {
 	// CloudflareOnly refuses every connection that does not come from
 	// Cloudflare's published IP ranges.
 	CloudflareOnly bool `json:"cloudflare_only"`
+	// Mode "enforce" (default) blocks; "log" lets everything through and only
+	// logs what would have been blocked, to tune rules on a live site first.
+	Mode string `json:"mode"`
 	// TrustedProxies are CIDRs (e.g. your own nginx) whose X-Forwarded-For
 	// header is believed. Cloudflare's ranges are always trusted for
 	// CF-Connecting-IP.
@@ -147,6 +157,7 @@ func Defaults() *Config {
 		OriginTimeout:   Duration{30 * time.Second},
 		MaxBodyMB:       64,
 		Cache: CacheConfig{
+			Enabled:              true,
 			MaxMemoryMB:          512,
 			MaxObjectMB:          16,
 			DefaultTTL:           Duration{60 * time.Second},
@@ -170,6 +181,7 @@ func Defaults() *Config {
 			},
 		},
 		Firewall: FirewallConfig{
+			Mode:           "enforce",
 			AllowMethods:   []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
 			RateLimitRPS:   30,
 			RateLimitBurst: 150,
@@ -271,7 +283,9 @@ func (c *Config) applyEnv() error {
 	list("EC_ALLOWED_HOSTS", &c.AllowedHosts)
 	boolean("EC_PRESERVE_HOST", &c.PreserveHost)
 	boolean("EC_SECURITY_HEADERS", &c.SecurityHeaders)
+	str("EC_FRAME_OPTIONS", &c.FrameOptions)
 
+	boolean("EC_CACHE", &c.Cache.Enabled)
 	integer("EC_MAX_MEMORY_MB", &c.Cache.MaxMemoryMB)
 	dur("EC_DEFAULT_TTL", &c.Cache.DefaultTTL)
 	boolean("EC_AGGRESSIVE", &c.Cache.Aggressive)
@@ -279,6 +293,7 @@ func (c *Config) applyEnv() error {
 	list("EC_BYPASS_PATHS", &c.Cache.BypassPaths)
 
 	boolean("EC_CLOUDFLARE_ONLY", &c.Firewall.CloudflareOnly)
+	str("EC_FIREWALL_MODE", &c.Firewall.Mode)
 	list("EC_TRUSTED_PROXIES", &c.Firewall.TrustedProxies)
 	list("EC_ALLOW", &c.Firewall.Allow)
 	list("EC_DENY", &c.Firewall.Deny)
@@ -318,6 +333,18 @@ func (c *Config) Validate() error {
 	}
 	if c.SiteScheme != "http" && c.SiteScheme != "https" {
 		return fmt.Errorf("site_scheme must be http or https")
+	}
+	switch c.Firewall.Mode = strings.ToLower(c.Firewall.Mode); c.Firewall.Mode {
+	case "":
+		c.Firewall.Mode = "enforce"
+	case "enforce", "log":
+	default:
+		return fmt.Errorf("firewall.mode must be enforce or log")
+	}
+	switch c.FrameOptions = strings.ToUpper(c.FrameOptions); c.FrameOptions {
+	case "", "SAMEORIGIN", "DENY":
+	default:
+		return fmt.Errorf("frame_options must be SAMEORIGIN, DENY or empty")
 	}
 	if c.Cache.MaxMemoryMB < 16 {
 		return fmt.Errorf("cache.max_memory_mb must be at least 16")

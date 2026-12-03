@@ -5,7 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"edgecache/internal/config"
+	"github.com/comfuzio/edgecache/internal/config"
 )
 
 func newFW(t *testing.T, mut func(*config.FirewallConfig), hosts ...string) *Firewall {
@@ -106,6 +106,24 @@ func TestBadHostAndBot(t *testing.T) {
 	r.Header.Set("User-Agent", "sqlmap/1.7")
 	if f.Check(r).Allowed {
 		t.Fatal("scanner user agent allowed")
+	}
+}
+
+func TestLogModeOnlyLogs(t *testing.T) {
+	f := newFW(t, func(c *config.FirewallConfig) { c.Mode, c.CloudflareOnly = "log", true })
+	var logged int
+	f.Logf = func(string, ...any) { logged++ }
+	for range 100 {
+		if d := f.Check(req("203.0.113.9:5000", "/.env")); !d.Allowed {
+			t.Fatalf("log mode blocked: %+v", d)
+		}
+	}
+	if s := f.Stats(); s.Mode != "log" || s.Blocked["not_cloudflare"] != 100 {
+		t.Fatalf("would-block not counted: %+v", s)
+	}
+	// Capped at 20 a second; the loop may straddle one second boundary.
+	if logged < 20 || logged > 40 {
+		t.Fatalf("logged %d lines for 100 blocks, want the per-second cap", logged)
 	}
 }
 

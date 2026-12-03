@@ -14,13 +14,13 @@ import (
 	"syscall"
 	"time"
 
-	"edgecache/internal/admin"
-	"edgecache/internal/assets"
-	"edgecache/internal/cache"
-	"edgecache/internal/config"
-	"edgecache/internal/firewall"
-	"edgecache/internal/proxy"
-	"edgecache/internal/warmer"
+	"github.com/comfuzio/edgecache/internal/admin"
+	"github.com/comfuzio/edgecache/internal/assets"
+	"github.com/comfuzio/edgecache/internal/cache"
+	"github.com/comfuzio/edgecache/internal/config"
+	"github.com/comfuzio/edgecache/internal/firewall"
+	"github.com/comfuzio/edgecache/internal/proxy"
+	"github.com/comfuzio/edgecache/internal/warmer"
 )
 
 func main() {
@@ -46,6 +46,7 @@ func main() {
 		log.Error("firewall", "err", err)
 		os.Exit(1)
 	}
+	fw.Logf = func(msg string, args ...any) { log.Warn(msg, args...) }
 	var as *assets.Assets
 	if cfg.Assets.Enabled {
 		var generated bool
@@ -93,7 +94,8 @@ func main() {
 	go func() { errc <- site.ListenAndServe() }()
 	go func() { errc <- adm.ListenAndServe() }()
 	log.Info("edgecache started", "listen", cfg.Listen, "admin", cfg.AdminListen, "origin", cfg.Origin,
-		"site", cfg.SiteHost, "memory_mb", cfg.Cache.MaxMemoryMB, "cloudflare_only", cfg.Firewall.CloudflareOnly)
+		"site", cfg.SiteHost, "cache", cfg.Cache.Enabled, "memory_mb", cfg.Cache.MaxMemoryMB,
+		"firewall_mode", cfg.Firewall.Mode, "cloudflare_only", cfg.Firewall.CloudflareOnly)
 
 	select {
 	case <-ctx.Done():

@@ -20,11 +20,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"edgecache/internal/assets"
-	"edgecache/internal/cache"
-	"edgecache/internal/config"
-	"edgecache/internal/firewall"
-	"edgecache/internal/flight"
+	"github.com/comfuzio/edgecache/internal/assets"
+	"github.com/comfuzio/edgecache/internal/cache"
+	"github.com/comfuzio/edgecache/internal/config"
+	"github.com/comfuzio/edgecache/internal/firewall"
+	"github.com/comfuzio/edgecache/internal/flight"
 )
 
 type Stats struct {
@@ -131,7 +131,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r = r.WithContext(context.WithValue(r.Context(), decisionKey{}, d))
-	if p.bypassReason(r) != "" {
+	if !p.cfg.Cache.Enabled || p.bypassReason(r) != "" {
 		p.Stats.Bypass.Add(1)
 		p.pass(w, r)
 		return
@@ -326,8 +326,8 @@ func (p *Proxy) addSecurityHeaders(h http.Header) {
 	if h.Get("Referrer-Policy") == "" {
 		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 	}
-	if h.Get("X-Frame-Options") == "" && !strings.Contains(h.Get("Content-Security-Policy"), "frame-ancestors") {
-		h.Set("X-Frame-Options", "SAMEORIGIN")
+	if p.cfg.FrameOptions != "" && h.Get("X-Frame-Options") == "" && !strings.Contains(h.Get("Content-Security-Policy"), "frame-ancestors") {
+		h.Set("X-Frame-Options", p.cfg.FrameOptions)
 	}
 }
 
@@ -396,6 +396,9 @@ func (p *Proxy) refresh(scheme, host, pq string) error {
 // Prefetch puts a page in RAM unless a fresh copy is already there. The warmer
 // calls it so pages are ready before anyone asks.
 func (p *Proxy) Prefetch(scheme, host, pq string) error {
+	if !p.cfg.Cache.Enabled {
+		return nil
+	}
 	u, err := url.ParseRequestURI(pq)
 	if err != nil {
 		return err

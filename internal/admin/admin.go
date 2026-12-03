@@ -14,11 +14,11 @@ import (
 	"strings"
 	"time"
 
-	"edgecache/internal/assets"
-	"edgecache/internal/cache"
-	"edgecache/internal/firewall"
-	"edgecache/internal/proxy"
-	"edgecache/internal/warmer"
+	"github.com/comfuzio/edgecache/internal/assets"
+	"github.com/comfuzio/edgecache/internal/cache"
+	"github.com/comfuzio/edgecache/internal/firewall"
+	"github.com/comfuzio/edgecache/internal/proxy"
+	"github.com/comfuzio/edgecache/internal/warmer"
 )
 
 type Server struct {

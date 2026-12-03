@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"edgecache/internal/cache"
-	"edgecache/internal/config"
-	"edgecache/internal/firewall"
+	"github.com/comfuzio/edgecache/internal/cache"
+	"github.com/comfuzio/edgecache/internal/config"
+	"github.com/comfuzio/edgecache/internal/firewall"
 )
 
 type origin struct {
@@ -206,6 +206,29 @@ func TestStaleWhileRevalidateAndStaleIfError(t *testing.T) {
 	})
 	if w := get(p, "/a"); w.Header().Get("X-Cache") != "STALE-ERROR" || w.Code != 200 {
 		t.Fatalf("want STALE-ERROR 200, got %d %s", w.Code, w.Header().Get("X-Cache"))
+	}
+}
+
+func TestCacheDisabledPassesEverything(t *testing.T) {
+	p, o := setup(t, page, func(c *config.Config) { c.Cache.Enabled = false })
+	for range 3 {
+		if w := get(p, "/a"); w.Header().Get("X-Cache") != "BYPASS" {
+			t.Fatalf("got %s with cache disabled", w.Header().Get("X-Cache"))
+		}
+	}
+	if o.hits.Load() != 3 {
+		t.Fatalf("origin hit %d times, want 3", o.hits.Load())
+	}
+}
+
+func TestFrameOptionsOnlyWhenConfigured(t *testing.T) {
+	p, _ := setup(t, page, nil)
+	if v := get(p, "/a").Header().Get("X-Frame-Options"); v != "" {
+		t.Fatalf("X-Frame-Options %q added by default", v)
+	}
+	p, _ = setup(t, page, func(c *config.Config) { c.FrameOptions = "DENY" })
+	if v := get(p, "/a").Header().Get("X-Frame-Options"); v != "DENY" {
+		t.Fatalf("X-Frame-Options %q, want DENY", v)
 	}
 }
 
