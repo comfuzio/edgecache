@@ -1,0 +1,28 @@
+# Put EdgeCache in front of any site: point your public port (or your
+# Cloudflare tunnel / reverse proxy) at edgecache:8080 instead of the app.
+services:
+  edgecache:
+    build: .
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 768m            # keep above EC_MAX_MEMORY_MB
+    ports:
+      - "80:8080"
+      - "127.0.0.1:9090:9090"  # admin API: localhost only
+    environment:
+      EC_ORIGIN: http://app:3000        # where your site really runs
+      EC_SITE_HOST: example.com         # your public domain
+      EC_MAX_MEMORY_MB: "512"
+      EC_ADMIN_TOKEN: change-me-long-random
+      EC_ASSETS_SECRET: change-me-another-long-random
+      EC_CLOUDFLARE_ONLY: "false"       # true = refuse anything not from Cloudflare
+      # EC_TRUSTED_PROXIES: 172.16.0.0/12   # if nginx/NPM sits in front of EdgeCache
+      # EC_DENY: 203.0.113.0/24
+      # EC_CONFIG: /config.json             # every setting, see config.example.json
+    # volumes:
+    #   - ./config.json:/config.json:ro
+
+  app:
+    image: your-site-image

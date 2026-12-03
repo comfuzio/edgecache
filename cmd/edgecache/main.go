@@ -1,0 +1,110 @@
+// EdgeCache: a RAM cache and firewall that sits in front of any website.
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"edgecache/internal/admin"
+	"edgecache/internal/assets"
+	"edgecache/internal/cache"
+	"edgecache/internal/config"
+	"edgecache/internal/firewall"
+	"edgecache/internal/proxy"
+	"edgecache/internal/warmer"
+)
+
+func main() {
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	cfgPath := flag.String("config", os.Getenv("EC_CONFIG"), "path to a JSON config file (optional)")
+	flag.Parse()
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		log.Error("config", "err", err)
+		os.Exit(1)
+	}
+	if cfg.AdminToken == "" {
+		b := make([]byte, 24)
+		rand.Read(b)
+		cfg.AdminToken = hex.EncodeToString(b)
+		log.Warn("no EC_ADMIN_TOKEN set; generated one for this run", "admin_token", cfg.AdminToken)
+	}
+
+	store := cache.New(int64(cfg.Cache.MaxMemoryMB) << 20)
+	fw, err := firewall.New(cfg.Firewall, cfg.AllowedHosts)
+	if err != nil {
+		log.Error("firewall", "err", err)
+		os.Exit(1)
+	}
+	var as *assets.Assets
+	if cfg.Assets.Enabled {
+		var generated bool
+		if as, generated, err = assets.New(cfg.Assets, store); err != nil {
+			log.Error("assets", "err", err)
+			os.Exit(1)
+		}
+		if generated {
+			log.Warn("no EC_ASSETS_SECRET set; using a random one (set it when running several replicas)")
+		}
+	}
+	px, err := proxy.New(cfg, store, fw, as)
+	if err != nil {
+		log.Error("proxy", "err", err)
+		os.Exit(1)
+	}
+	wm := warmer.New(cfg, px, log)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go fw.Run(ctx, func(msg string, args ...any) { log.Info(msg, args...) })
+	go wm.Run(ctx)
+
+	site := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           px,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       5 * time.Minute,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
+		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelDebug),
+	}
+	adm := &http.Server{
+		Addr: cfg.AdminListen,
+		Handler: (&admin.Server{
+			Token: cfg.AdminToken, Cache: store, Proxy: px, Firewall: fw, Assets: as,
+			Warmer: wm, Started: time.Now(), Ctx: ctx,
+		}).Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+	}
+
+	errc := make(chan error, 2)
+	go func() { errc <- site.ListenAndServe() }()
+	go func() { errc <- adm.ListenAndServe() }()
+	log.Info("edgecache started", "listen", cfg.Listen, "admin", cfg.AdminListen, "origin", cfg.Origin,
+		"site", cfg.SiteHost, "memory_mb", cfg.Cache.MaxMemoryMB, "cloudflare_only", cfg.Firewall.CloudflareOnly)
+
+	select {
+	case <-ctx.Done():
+	case err := <-errc:
+		if !errors.Is(err, http.ErrServerClosed) {
+			log.Error("server", "err", err)
+		}
+	}
+	shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	site.Shutdown(shutdown)
+	adm.Shutdown(shutdown)
+	log.Info("edgecache stopped")
+}

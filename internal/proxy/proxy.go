@@ -1,0 +1,494 @@
+// Package proxy is the request path: firewall, then RAM cache, then origin.
+//
+// Pages are fetched for the cache as an anonymous visitor: no cookies and only
+// a few safe headers are sent, so one visitor can never poison the copy
+// another visitor gets (no unkeyed-header cache poisoning), and private pages
+// never end up shared.
+package proxy
+
+import (
+	"context"
+	"errors"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"edgecache/internal/assets"
+	"edgecache/internal/cache"
+	"edgecache/internal/config"
+	"edgecache/internal/firewall"
+	"edgecache/internal/flight"
+)
+
+type Stats struct {
+	Hits         atomic.Int64
+	Misses       atomic.Int64
+	Stale        atomic.Int64
+	StaleError   atomic.Int64
+	Bypass       atomic.Int64
+	Uncacheable  atomic.Int64
+	OriginErrors atomic.Int64
+	Refreshes    atomic.Int64
+}
+
+type Proxy struct {
+	cfg       *config.Config
+	origin    *url.URL
+	cache     *cache.Cache
+	fw        *firewall.Firewall
+	assets    *assets.Assets
+	transport *http.Transport
+	client    *http.Client
+	rp        *httputil.ReverseProxy
+	flights   flight.Group[*fetched]
+	Stats     Stats
+
+	sessionCookies []string
+	ignoreParams   []string
+	bypassPaths    []string
+	maxObject      int64
+	maxBody        int64
+}
+
+// fetched is one origin answer, shared by every request that waited on it.
+type fetched struct {
+	entry     *cache.Entry // the buffered response
+	cacheable bool
+	// Responses too big for RAM are not buffered: the request that fetched
+	// them streams stream (after prefix); the others go to the origin themselves.
+	stream *http.Response
+	prefix []byte
+}
+
+type decisionKey struct{}
+
+func New(cfg *config.Config, c *cache.Cache, fw *firewall.Firewall, as *assets.Assets) (*Proxy, error) {
+	origin, err := url.Parse(cfg.Origin)
+	if err != nil {
+		return nil, err
+	}
+	p := &Proxy{
+		cfg: cfg, origin: origin, cache: c, fw: fw, assets: as,
+		maxObject: int64(cfg.Cache.MaxObjectMB) << 20,
+		maxBody:   int64(cfg.MaxBodyMB) << 20,
+	}
+	for _, s := range cfg.Cache.SessionCookies {
+		p.sessionCookies = append(p.sessionCookies, strings.ToLower(s))
+	}
+	for _, s := range cfg.Cache.IgnoreQueryParams {
+		p.ignoreParams = append(p.ignoreParams, strings.ToLower(s))
+	}
+	for _, s := range cfg.Cache.BypassPaths {
+		p.bypassPaths = append(p.bypassPaths, strings.ToLower(s))
+	}
+	p.transport = &http.Transport{
+		Proxy:                 nil,
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          1024,
+		MaxIdleConnsPerHost:   256,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: cfg.OriginTimeout.Duration,
+	}
+	p.client = &http.Client{
+		Transport: p.transport,
+		// Redirects are answers to cache, not to follow.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	p.rp = &httputil.ReverseProxy{
+		Rewrite:   p.rewritePass,
+		Transport: p.transport,
+		ModifyResponse: func(resp *http.Response) error {
+			resp.Header.Set("X-Cache", "BYPASS")
+			p.addSecurityHeaders(resp.Header)
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			p.Stats.OriginErrors.Add(1)
+			http.Error(w, "Bad Gateway", http.StatusBadGateway)
+		},
+	}
+	return p, nil
+}
+
+func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	d := p.fw.Check(r)
+	if !d.Allowed {
+		http.Error(w, http.StatusText(d.Status), d.Status)
+		return
+	}
+	if p.assets != nil && strings.HasPrefix(r.URL.Path, "/_ec/") {
+		p.assets.ServeHTTP(w, r)
+		return
+	}
+	r = r.WithContext(context.WithValue(r.Context(), decisionKey{}, d))
+	if p.bypassReason(r) != "" {
+		p.Stats.Bypass.Add(1)
+		p.pass(w, r)
+		return
+	}
+
+	host := hostOnly(r.Host)
+	pq := normalizePath(r.URL, p.ignoreParams)
+	key := d.Proto + "://" + host + pq
+	now := time.Now()
+
+	stale := p.cache.Get(key)
+	if stale != nil {
+		switch {
+		case now.Before(stale.FreshUntil):
+			stale.Hit()
+			p.Stats.Hits.Add(1)
+			cache.Write(w, r, stale, "HIT")
+			return
+		case now.Before(stale.StaleUntil):
+			stale.Hit()
+			p.Stats.Stale.Add(1)
+			p.revalidate(d.Proto, host, pq)
+			cache.Write(w, r, stale, "STALE")
+			return
+		}
+	}
+
+	f, err, leader := p.flights.Do(key, func() (*fetched, error) {
+		return p.fetch(d.Proto, host, pq, r.Header, d.ClientIP.String())
+	})
+	if (err != nil || (f.entry != nil && f.entry.Status >= 500)) && stale != nil && now.Before(stale.ErrorUntil) {
+		if err == nil && f.stream != nil && leader {
+			f.stream.Body.Close()
+		}
+		p.Stats.StaleError.Add(1)
+		cache.Write(w, r, stale, "STALE-ERROR")
+		return
+	}
+	switch {
+	case err != nil:
+		p.Stats.OriginErrors.Add(1)
+		http.Error(w, "Bad Gateway", http.StatusBadGateway)
+	case f.stream != nil:
+		p.Stats.Uncacheable.Add(1)
+		if leader {
+			p.streamLarge(w, r, f)
+		} else {
+			p.pass(w, r)
+		}
+	case f.cacheable:
+		p.Stats.Misses.Add(1)
+		cache.Write(w, r, f.entry, "MISS")
+	case leader:
+		// Not shareable (Set-Cookie, private...): only the request that
+		// fetched it may have it.
+		p.Stats.Uncacheable.Add(1)
+		cache.Write(w, r, f.entry, "UNCACHEABLE")
+	default:
+		p.Stats.Uncacheable.Add(1)
+		p.pass(w, r)
+	}
+}
+
+// fetch asks the origin for a page as an anonymous visitor and stores the
+// answer when it may be shared.
+func (p *Proxy) fetch(scheme, host, pq string, client http.Header, clientIP string) (*fetched, error) {
+	// The timeout covers headers and buffered bodies; a large file that is
+	// streamed on gets no deadline (the timer is stopped), so slow downloads
+	// are not cut off.
+	ctx, cancel := context.WithCancel(context.Background())
+	timer := time.AfterFunc(p.cfg.OriginTimeout.Duration, cancel)
+	target := strings.TrimRight(p.origin.String(), "/") + pq
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	if p.cfg.PreserveHost {
+		req.Host = host
+	}
+	for _, h := range []string{"Accept", "Accept-Language", "User-Agent"} {
+		if v := client.Get(h); v != "" {
+			req.Header.Set(h, v)
+		}
+	}
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; EdgeCache/0.1)")
+	}
+	req.Header.Set("X-Forwarded-Proto", scheme)
+	req.Header.Set("X-Forwarded-Host", host)
+	if clientIP != "" {
+		req.Header.Set("X-Forwarded-For", clientIP)
+		req.Header.Set("X-Real-IP", clientIP)
+	}
+	req.Header.Set("X-EdgeCache", "fetch")
+
+	resp, err := p.client.Do(req)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	cacheable, ttl := responsePolicy(&p.cfg.Cache, resp, pq)
+	if resp.ContentLength > p.maxObject {
+		timer.Stop()
+		resp.Body = cancelOnClose{resp.Body, cancel}
+		return &fetched{stream: resp}, nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, p.maxObject+1))
+	if err != nil {
+		resp.Body.Close()
+		cancel()
+		return nil, err
+	}
+	if int64(len(body)) > p.maxObject {
+		timer.Stop()
+		resp.Body = cancelOnClose{resp.Body, cancel}
+		return &fetched{stream: resp, prefix: body}, nil
+	}
+	timer.Stop()
+	resp.Body.Close()
+	cancel()
+
+	e := p.buildEntry(scheme, host, pq, resp, body, cacheable, ttl)
+	key := scheme + "://" + host + pq
+	if cacheable {
+		p.cache.Set(e)
+	} else if resp.StatusCode < 500 {
+		p.cache.Delete(key) // the page stopped being cacheable
+	}
+	return &fetched{entry: e, cacheable: cacheable}, nil
+}
+
+var hopHeaders = []string{
+	"Connection", "Keep-Alive", "Proxy-Connection", "Proxy-Authenticate", "Proxy-Authorization",
+	"Te", "Trailer", "Transfer-Encoding", "Upgrade", "Content-Length", "Date", "Age",
+}
+
+func (p *Proxy) buildEntry(scheme, host, pq string, resp *http.Response, body []byte, cacheable bool, ttl time.Duration) *cache.Entry {
+	h := resp.Header.Clone()
+	for _, f := range h.Values("Connection") {
+		for _, name := range strings.Split(f, ",") {
+			h.Del(strings.TrimSpace(name))
+		}
+	}
+	for _, name := range hopHeaders {
+		h.Del(name)
+	}
+	p.addSecurityHeaders(h)
+	now := time.Now()
+	e := &cache.Entry{
+		Key: scheme + "://" + host + pq, Scheme: scheme, Host: host, PathQuery: pq,
+		Status: resp.StatusCode, Header: h, Body: body, StoredAt: now,
+	}
+	if !cacheable {
+		return e
+	}
+	h.Del("Set-Cookie")
+	h.Del("ETag")
+	ct := h.Get("Content-Type")
+	if p.assets != nil && p.assets.RewriteEnabled() && isHTML(ct) && h.Get("Content-Encoding") == "" {
+		e.Body = p.assets.RewriteHTML(body)
+	}
+	if h.Get("Content-Encoding") == "" && cache.Compressible(ct) {
+		e.Gzip = cache.Compress(e.Body)
+	}
+	e.ETag = cache.ETagFor(e.Body)
+	e.FreshUntil = now.Add(ttl)
+	e.StaleUntil = e.FreshUntil.Add(p.cfg.Cache.StaleWhileRevalidate.Duration)
+	e.ErrorUntil = e.FreshUntil.Add(p.cfg.Cache.StaleIfError.Duration)
+	return e
+}
+
+func isHTML(ct string) bool {
+	mt, _, _ := mime.ParseMediaType(ct)
+	return mt == "text/html" || mt == "application/xhtml+xml"
+}
+
+func (p *Proxy) addSecurityHeaders(h http.Header) {
+	if !p.cfg.SecurityHeaders {
+		return
+	}
+	if h.Get("X-Content-Type-Options") == "" {
+		h.Set("X-Content-Type-Options", "nosniff")
+	}
+	if h.Get("Referrer-Policy") == "" {
+		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	}
+	if h.Get("X-Frame-Options") == "" && !strings.Contains(h.Get("Content-Security-Policy"), "frame-ancestors") {
+		h.Set("X-Frame-Options", "SAMEORIGIN")
+	}
+}
+
+// revalidate refreshes a key in the background unless that is already running.
+func (p *Proxy) revalidate(scheme, host, pq string) {
+	key := scheme + "://" + host + pq
+	if p.flights.InFlight(key) {
+		return
+	}
+	go p.refresh(scheme, host, pq)
+}
+
+func (p *Proxy) refresh(scheme, host, pq string) error {
+	key := scheme + "://" + host + pq
+	f, err, leader := p.flights.Do(key, func() (*fetched, error) {
+		return p.fetch(scheme, host, pq, http.Header{}, "")
+	})
+	if err != nil {
+		p.Stats.OriginErrors.Add(1)
+		return err
+	}
+	if f.stream != nil && leader {
+		f.stream.Body.Close()
+	}
+	p.Stats.Refreshes.Add(1)
+	return nil
+}
+
+// Prefetch puts a page in RAM unless a fresh copy is already there. The warmer
+// calls it so pages are ready before anyone asks.
+func (p *Proxy) Prefetch(scheme, host, pq string) error {
+	u, err := url.ParseRequestURI(pq)
+	if err != nil {
+		return err
+	}
+	pq = normalizePath(u, p.ignoreParams)
+	if e := p.cache.Get(scheme + "://" + host + pq); e != nil && time.Now().Before(e.FreshUntil) {
+		return nil
+	}
+	return p.refresh(scheme, host, pq)
+}
+
+// RefreshAhead re-fetches pages that were read since they were stored and
+// are in the last quarter of their freshness, so popular pages never expire
+// in front of a visitor. Pages nobody reads drop out of this on their own.
+func (p *Proxy) RefreshAhead(ctx context.Context, workers int) int {
+	now := time.Now()
+	var due []*cache.Entry
+	p.cache.Range(func(e *cache.Entry) bool {
+		if e.Host == "" || e.Hits() == 0 || !now.Before(e.StaleUntil) {
+			return true
+		}
+		if now.After(e.FreshUntil.Add(-e.TTL() / 4)) {
+			due = append(due, e)
+		}
+		return true
+	})
+	sem := make(chan struct{}, max(workers, 1))
+	var wg sync.WaitGroup
+	for _, e := range due {
+		if ctx.Err() != nil {
+			break
+		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			p.refresh(e.Scheme, e.Host, e.PathQuery)
+		}()
+	}
+	wg.Wait()
+	return len(due)
+}
+
+// OriginGet fetches a raw document (a sitemap) from the origin, uncached.
+func (p *Proxy) OriginGet(ctx context.Context, host, pq string, limit int64) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(p.origin.String(), "/")+pq, nil)
+	if err != nil {
+		return nil, err
+	}
+	if p.cfg.PreserveHost {
+		req.Host = host
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; EdgeCache-Warmer/0.1)")
+	req.Header.Set("X-Forwarded-Proto", p.cfg.SiteScheme)
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, errors.New("origin answered " + resp.Status)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, limit))
+}
+
+// KeyFor returns the cache key a URL is stored under.
+func (p *Proxy) KeyFor(u *url.URL) string {
+	return u.Scheme + "://" + hostOnly(u.Host) + normalizePath(u, p.ignoreParams)
+}
+
+func (p *Proxy) pass(w http.ResponseWriter, r *http.Request) {
+	if p.maxBody > 0 {
+		if r.ContentLength > p.maxBody {
+			http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, p.maxBody)
+		}
+	}
+	p.rp.ServeHTTP(w, r)
+}
+
+// rewritePass prepares a pass-through request. Forwarding headers from the
+// visitor are replaced with ones we checked, so the origin cannot be fooled
+// about the client IP.
+func (p *Proxy) rewritePass(pr *httputil.ProxyRequest) {
+	pr.SetURL(p.origin)
+	if p.cfg.PreserveHost {
+		pr.Out.Host = pr.In.Host
+	}
+	d, _ := pr.In.Context().Value(decisionKey{}).(firewall.Decision)
+	for _, h := range []string{"CF-Connecting-IP", "True-Client-IP", "X-Real-IP", "X-Client-IP", "Forwarded"} {
+		pr.Out.Header.Del(h)
+	}
+	ip := d.ClientIP.String()
+	pr.Out.Header.Set("X-Forwarded-For", ip)
+	pr.Out.Header.Set("X-Real-IP", ip)
+	if d.ViaCloudflare {
+		pr.Out.Header.Set("CF-Connecting-IP", ip)
+	}
+	pr.Out.Header.Set("X-Forwarded-Proto", d.Proto)
+	pr.Out.Header.Set("X-Forwarded-Host", pr.In.Host)
+}
+
+func (p *Proxy) streamLarge(w http.ResponseWriter, r *http.Request, f *fetched) {
+	defer f.stream.Body.Close()
+	h := w.Header()
+	for k, vs := range f.stream.Header {
+		h[k] = vs
+	}
+	for _, name := range hopHeaders[:len(hopHeaders)-3] { // keep Content-Length, Date, Age
+		h.Del(name)
+	}
+	h.Set("X-Cache", "BYPASS")
+	p.addSecurityHeaders(h)
+	w.WriteHeader(f.stream.StatusCode)
+	if r.Method == http.MethodHead {
+		return
+	}
+	w.Write(f.prefix)
+	io.Copy(w, f.stream.Body)
+}
+
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c cancelOnClose) Close() error {
+	err := c.ReadCloser.Close()
+	c.cancel()
+	return err
+}
+
+func hostOnly(h string) string {
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	return strings.ToLower(strings.TrimSuffix(h, "."))
+}

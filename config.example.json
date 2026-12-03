@@ -1,0 +1,58 @@
+{
+  "origin": "http://app:3000",
+  "site_host": "e-arena.gr",
+  "site_scheme": "https",
+  "allowed_hosts": ["e-arena.gr", "www.e-arena.gr"],
+  "preserve_host": true,
+  "security_headers": true,
+  "origin_timeout": "30s",
+  "max_body_mb": 64,
+
+  "cache": {
+    "max_memory_mb": 512,
+    "max_object_mb": 16,
+    "default_ttl": "60s",
+    "static_ttl": "168h",
+    "negative_ttl": "30s",
+    "stale_while_revalidate": "1h",
+    "stale_if_error": "24h",
+    "aggressive": true,
+    "session_cookies": ["sess", "sid", "auth", "token", "jwt", "login", "wordpress_logged_in", "wp-postpass", "comment_author", "woocommerce", "cart", "__host-", "__secure-"],
+    "ignore_query_params": ["utm_*", "fbclid", "gclid", "gbraid", "wbraid", "msclkid", "dclid", "mc_cid", "mc_eid", "_ga", "_gl", "yclid", "igshid", "ttclid", "twclid"],
+    "bypass_paths": ["/admin", "/studio", "/api/", "/login", "/logout", "/account", "/wp-admin", "/wp-login.php", "/cart", "/checkout", "/my-account"]
+  },
+
+  "firewall": {
+    "cloudflare_only": false,
+    "trusted_proxies": [],
+    "allow": [],
+    "deny": [],
+    "allow_methods": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    "rate_limit_rps": 30,
+    "rate_limit_burst": 150,
+    "block_dotfiles": true,
+    "block_paths": ["/wp-config.php", "/vendor/phpunit/", "/cgi-bin/", "/xmlrpc.php"],
+    "block_user_agents": ["sqlmap", "nikto", "nmap", "masscan", "zgrab", "nuclei", "wpscan", "dirbuster", "gobuster"],
+    "max_url_length": 4096
+  },
+
+  "warm": {
+    "enabled": true,
+    "sitemaps": ["/sitemap.xml"],
+    "interval": "30m",
+    "concurrency": 4,
+    "max_urls": 5000,
+    "refresh_ahead": true
+  },
+
+  "assets": {
+    "enabled": true,
+    "secret": "",
+    "hosts": ["i.ytimg.com", "img.youtube.com", "i.vimeocdn.com", "*.tiktokcdn.com", "*.tiktokcdn-us.com", "*.tiktokcdn-eu.com", "pbs.twimg.com", "*.cdninstagram.com", "*.fbcdn.net"],
+    "types": ["image/jpeg", "image/png", "image/webp", "image/avif", "image/gif"],
+    "ttl": "168h",
+    "max_object_mb": 10,
+    "rewrite_html": true,
+    "youtube_facade": false
+  }
+}
