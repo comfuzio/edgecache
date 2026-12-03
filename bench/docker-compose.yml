@@ -1,0 +1,38 @@
+# EdgeCache benchmark: the same traffic straight to a simulated CMS origin,
+# and through EdgeCache. Origin and EdgeCache are pinned to the same number of CPU threads.
+#   docker compose -f bench/docker-compose.yml up --build --abort-on-container-exit --exit-code-from bench
+# Results land in bench/results/.
+name: edgecache-bench
+
+services:
+  origin:
+    build: { context: .., dockerfile: bench/Dockerfile, target: simorigin }
+    command: ["-pages", "500", "-workers", "16", "-db", "25ms", "-cpu", "80000"]
+    cpuset: "0-1"
+    mem_limit: 512m
+
+  edgecache:
+    build: { context: .. }
+    cpuset: "2-3"
+    mem_limit: 1g
+    environment:
+      EC_ORIGIN: http://origin:8081
+      EC_SITE_HOST: edgecache
+      EC_SITE_SCHEME: http
+      EC_ADMIN_LISTEN: ":9090"
+      EC_ADMIN_TOKEN: bench
+      EC_ASSETS_SECRET: bench-secret-0123456789
+      EC_RATE_LIMIT_RPS: "0"   # one load-generator IP; the limiter would (correctly) throttle it
+      EC_MAX_MEMORY_MB: "512"
+      EC_DEFAULT_TTL: 10s       # pages go stale after 10 s: a conservative, near-real-time setting
+    depends_on: [origin]
+
+  bench:
+    build: { context: .., dockerfile: bench/Dockerfile, target: ecbench }
+    cpuset: "4-11"
+    depends_on: [edgecache]
+    command:
+      - -note
+      - "Docker on one host (Ryzen 7 9800X3D). Origin and EdgeCache pinned to 2 CPU threads each; load generator 8 threads. Simulated CMS origin: 500 articles of ~55 KB, 25 ms database wait + ~5 ms render CPU per page, 16 workers, sends Cache-Control: no-cache on pages (EdgeCache TTL 10 s); static files: 80 KB CSS, 250 KB JS, 120 KB images."
+    volumes:
+      - ./results:/out

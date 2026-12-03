@@ -1,3 +1,4 @@
 *.exe
 *.md
 docker-compose*.yml
+bench/results

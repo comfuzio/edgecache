@@ -118,4 +118,10 @@ curl localhost:9090/healthz
 5. **Cookie variants**: optional cache variants per named cookie (theme, language).
 6. **TLS** directly in the container (ACME) for sites not behind Cloudflare or nginx.
 7. **Cluster mode**: several replicas sharing purges (pub/sub), optional disk tier.
-8. **Benchmarks** with `wrk`/`oha` against the origin directly vs through EdgeCache.
+8. **Benchmark against E-Arena's real app** (the synthetic suite is done, see below).
+
+## Benchmarks
+
+On a simulated CMS origin, dynamic pages get **76–89× more throughput and 30–110×
+lower latency**, 66% less bandwidth, and 0 errors during a 25 s origin outage. Full
+results, method and caveats are in [bench/README.md](bench/README.md).

@@ -209,6 +209,39 @@ func TestStaleWhileRevalidateAndStaleIfError(t *testing.T) {
 	}
 }
 
+func TestOutageDoesNotHammerOrigin(t *testing.T) {
+	var down atomic.Bool
+	p, o := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if down.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		page(w, r)
+	}, nil)
+	get(p, "/a")
+	down.Store(true)
+	o.hits.Store(0)
+	for _, stillStale := range []bool{true, false} {
+		// Expire the copy: first within the stale window, then past it.
+		p.cache.Range(func(e *cache.Entry) bool {
+			e.FreshUntil = time.Now().Add(-time.Second)
+			if !stillStale {
+				e.StaleUntil = time.Now().Add(-time.Second)
+			}
+			return true
+		})
+		for range 200 {
+			if w := get(p, "/a"); w.Code != 200 {
+				t.Fatalf("visitor got %d during outage", w.Code)
+			}
+		}
+		time.Sleep(50 * time.Millisecond) // let background revalidation finish
+	}
+	if n := o.hits.Load(); n != 1 {
+		t.Fatalf("down origin got %d requests from 400 visitors, want 1", n)
+	}
+}
+
 func TestPassThroughSetsVerifiedClientIP(t *testing.T) {
 	var xff, cf string
 	var mu sync.Mutex

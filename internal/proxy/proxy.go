@@ -48,6 +48,7 @@ type Proxy struct {
 	client    *http.Client
 	rp        *httputil.ReverseProxy
 	flights   flight.Group[*fetched]
+	backoff   sync.Map // cache key -> time.Time before which the origin is not asked again
 	Stats     Stats
 
 	sessionCookies []string
@@ -155,11 +156,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.revalidate(d.Proto, host, pq)
 			cache.Write(w, r, stale, "STALE")
 			return
+		case now.Before(stale.ErrorUntil) && p.inBackoff(key, now):
+			// The origin just failed for this page: don't ask again yet.
+			p.Stats.StaleError.Add(1)
+			cache.Write(w, r, stale, "STALE-ERROR")
+			return
 		}
 	}
 
 	f, err, leader := p.flights.Do(key, func() (*fetched, error) {
-		return p.fetch(d.Proto, host, pq, r.Header, d.ClientIP.String())
+		f, err := p.fetch(d.Proto, host, pq, r.Header, d.ClientIP.String())
+		p.noteResult(key, f, err)
+		return f, err
 	})
 	if (err != nil || (f.entry != nil && f.entry.Status >= 500)) && stale != nil && now.Before(stale.ErrorUntil) {
 		if err == nil && f.stream != nil && leader {
@@ -323,10 +331,42 @@ func (p *Proxy) addSecurityHeaders(h http.Header) {
 	}
 }
 
-// revalidate refreshes a key in the background unless that is already running.
+// failBackoff is how long a page whose origin fetch failed (error or 5xx) is
+// left alone: it keeps being served from cache and the origin is not asked
+// again for it. Without this, every visitor of a stale page during an outage
+// would fire another request at the struggling origin.
+const failBackoff = 5 * time.Second
+
+var errBackoff = errors.New("origin failed recently for this page; backing off")
+
+func (p *Proxy) inBackoff(key string, now time.Time) bool {
+	v, ok := p.backoff.Load(key)
+	return ok && now.Before(v.(time.Time))
+}
+
+func (p *Proxy) noteResult(key string, f *fetched, err error) {
+	if err != nil || (f.entry != nil && f.entry.Status >= 500) {
+		p.backoff.Store(key, time.Now().Add(failBackoff))
+		return
+	}
+	p.backoff.Delete(key)
+}
+
+// sweepBackoff forgets expired back-offs so the map cannot grow without bound.
+func (p *Proxy) sweepBackoff(now time.Time) {
+	p.backoff.Range(func(k, v any) bool {
+		if !now.Before(v.(time.Time)) {
+			p.backoff.Delete(k)
+		}
+		return true
+	})
+}
+
+// revalidate refreshes a key in the background unless that is already
+// running or the origin failed for it moments ago.
 func (p *Proxy) revalidate(scheme, host, pq string) {
 	key := scheme + "://" + host + pq
-	if p.flights.InFlight(key) {
+	if p.flights.InFlight(key) || p.inBackoff(key, time.Now()) {
 		return
 	}
 	go p.refresh(scheme, host, pq)
@@ -334,8 +374,13 @@ func (p *Proxy) revalidate(scheme, host, pq string) {
 
 func (p *Proxy) refresh(scheme, host, pq string) error {
 	key := scheme + "://" + host + pq
+	if p.inBackoff(key, time.Now()) {
+		return errBackoff
+	}
 	f, err, leader := p.flights.Do(key, func() (*fetched, error) {
-		return p.fetch(scheme, host, pq, http.Header{}, "")
+		f, err := p.fetch(scheme, host, pq, http.Header{}, "")
+		p.noteResult(key, f, err)
+		return f, err
 	})
 	if err != nil {
 		p.Stats.OriginErrors.Add(1)
@@ -367,6 +412,7 @@ func (p *Proxy) Prefetch(scheme, host, pq string) error {
 // in front of a visitor. Pages nobody reads drop out of this on their own.
 func (p *Proxy) RefreshAhead(ctx context.Context, workers int) int {
 	now := time.Now()
+	p.sweepBackoff(now)
 	var due []*cache.Entry
 	p.cache.Range(func(e *cache.Entry) bool {
 		if e.Host == "" || e.Hits() == 0 || !now.Before(e.StaleUntil) {
