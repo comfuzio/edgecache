@@ -13,7 +13,7 @@ docker run -d --rm --name edgecache --network ec-demo -p 8080:8080 -p 127.0.0.1:
   -e EC_SITE_HOST=localhost \
   -e EC_SITE_SCHEME=http \
   -e EC_ADMIN_TOKEN=demo-token \
-  hub.virtualmachine.gr/edgecache:latest
+  ghcr.io/comfuzio/edgecache:latest
 ```
 
 `EC_SITE_SCHEME=http` is needed here only because the demo has no HTTPS in front of it

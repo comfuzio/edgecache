@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.3.0 (2026-12-07)
 
 - **Multi-site mode** for hosting servers ([docs](docs/multisite.md)): `sites` and
   `sites_file` list many sites behind one instance, each with its own hosts (exact or
@@ -15,6 +15,15 @@
   hosts that leave a site are purged; an invalid config is refused.
 - `/stats` → `sites` with per-site counters; totals cover every pool.
 - Design and plan for Plesk servers: [docs/design/plesk.md](docs/design/plesk.md).
+- **Use-case guides** ([docs/guides](docs/guides/README.md)): WordPress/WooCommerce,
+  PHP sites and other CMSs, static sites, firewall only, Cloudflare, reverse proxies,
+  many sites on one server, Kubernetes, Plesk status.
+- **Public images** on `ghcr.io/comfuzio/edgecache` for `linux/amd64` and
+  `linux/arm64`, built by a release workflow on every version tag. The Dockerfile
+  cross-compiles.
+- The version is stamped into the binary: in the start-up log and `/stats` → `version`.
+- License: [PolyForm Noncommercial 1.0.0](LICENSE.md). Free for noncommercial use;
+  commercial use needs a license from the author.
 
 ## 0.2.0 (2026-12-03)
 

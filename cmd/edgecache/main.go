@@ -23,6 +23,9 @@ import (
 	"github.com/comfuzio/edgecache/internal/warmer"
 )
 
+// version is set at build time (-ldflags "-X main.version=v0.3.0").
+var version = "dev"
+
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	cfgPath := flag.String("config", os.Getenv("EC_CONFIG"), "path to a JSON config file (optional)")
@@ -110,7 +113,7 @@ func main() {
 	adm := &http.Server{
 		Addr: cfg.AdminListen,
 		Handler: (&admin.Server{
-			Token: cfg.AdminToken, Proxy: px, Assets: as,
+			Token: cfg.AdminToken, Version: version, Proxy: px, Assets: as,
 			Warmer: wm, Started: time.Now(), Ctx: ctx, Reload: reload,
 		}).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -121,7 +124,7 @@ func main() {
 	errc := make(chan error, 2)
 	go func() { errc <- site.ListenAndServe() }()
 	go func() { errc <- adm.ListenAndServe() }()
-	log.Info("edgecache started", "listen", cfg.Listen, "admin", cfg.AdminListen, "origin", cfg.Origin,
+	log.Info("edgecache started", "version", version, "listen", cfg.Listen, "admin", cfg.AdminListen, "origin", cfg.Origin,
 		"site", cfg.SiteHost, "sites", len(cfg.Sites), "cache", cfg.Cache.Enabled, "memory_mb", cfg.Cache.MaxMemoryMB,
 		"firewall_mode", cfg.Firewall.Mode, "cloudflare_only", cfg.Firewall.CloudflareOnly)
 

@@ -2,7 +2,7 @@
 # Cloudflare tunnel / reverse proxy) at edgecache:8080 instead of the app.
 services:
   edgecache:
-    image: hub.virtualmachine.gr/edgecache:0.2.0   # or: build: .
+    image: ghcr.io/comfuzio/edgecache:0.3.0   # or: build: .
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]

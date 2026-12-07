@@ -56,7 +56,7 @@ ones. The symptom: `MISS` on pages the warmer just fetched. The fix: trust the p
 ```yaml
 services:
   edgecache:
-    image: hub.virtualmachine.gr/edgecache:0.2.0   # pin a version in production
+    image: ghcr.io/comfuzio/edgecache:0.3.0   # pin a version in production
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
@@ -90,7 +90,7 @@ Keep secrets in an `.env` file next to the compose file, not in the YAML.
 
 ## Upgrading and rolling back
 
-Images are tagged with versions (`0.2.0`) plus `latest`. Pin a version in production.
+Images are tagged with versions (`0.3.0`) plus `latest`. Pin a version in production.
 Restarting empties the RAM cache, and the warmer refills it from the sitemap within
 seconds, so a restart costs a short burst of origin load, not downtime.
 

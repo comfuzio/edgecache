@@ -22,6 +22,7 @@ import (
 
 type Server struct {
 	Token   string
+	Version string
 	Proxy   *proxy.Proxy
 	Assets  *assets.Assets
 	Warmer  *warmer.Warmer
@@ -77,6 +78,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{
+		"version":  s.Version,
 		"uptime":   time.Since(s.Started).Round(time.Second).String(),
 		"cache":    s.Proxy.CacheStats(),
 		"requests": s.Proxy.Stats.Map(),

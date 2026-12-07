@@ -6,8 +6,15 @@ Point your traffic at EdgeCache instead of your app. It serves pages and static 
 memory in under a millisecond, keeps itself warm, keeps your site up when the app
 goes down, and stops bad traffic before it reaches your server.
 
-> **Status: private beta (0.2.x).** In use on a test basis on our own sites. Expect
+> **Status: beta (0.3.x).** In use on a test basis on our own sites. Expect
 > configuration names to settle before 1.0.
+>
+> **Free for noncommercial use** ([PolyForm Noncommercial 1.0.0](LICENSE.md)).
+> Businesses need a commercial license: see [License](#license).
+
+Not sure where to start? **[Pick your use case](docs/guides/README.md)**: WordPress,
+any PHP site or CMS, static sites, Next.js, firewall only, several sites on one
+server, and more.
 
 ## Why
 
@@ -61,7 +68,7 @@ docker run -d --name edgecache --read-only --cap-drop ALL \
   -e EC_SITE_HOST=example.com \
   -e EC_ADMIN_TOKEN="$(openssl rand -hex 24)" \
   -e EC_ASSETS_SECRET="$(openssl rand -hex 24)" \
-  hub.virtualmachine.gr/edgecache:latest
+  ghcr.io/comfuzio/edgecache:latest
 
 curl -sI http://localhost/ -H 'Host: example.com' | grep -i x-cache   # MISS, then HIT
 ```
@@ -72,6 +79,7 @@ Every response carries `X-Cache: HIT | MISS | STALE | STALE-ERROR | BYPASS | UNC
 
 | | |
 |---|---|
+| [Use-case guides](docs/guides/README.md) | Step-by-step setups: WordPress, PHP/CMS, static sites, Next.js, firewall only, many sites, Plesk |
 | [Getting started](docs/getting-started.md) | Run it locally in five minutes and read the `X-Cache` header |
 | [Deployment](docs/deployment.md) | Behind Cloudflare, behind nginx/NPM, or direct; sizing; upgrades |
 | [Live rollout](docs/rollout.md) | Step-by-step plan for putting it in front of a production site safely |
@@ -97,6 +105,10 @@ docker compose -f bench/docker-compose.yml up --build --abort-on-container-exit 
 
 Requires Go 1.24+ (the image builds with Go 1.27).
 
+**Images:** `ghcr.io/comfuzio/edgecache:<version>` and `:latest`, for `linux/amd64`
+and `linux/arm64`. Pushing a `v*` tag builds and publishes them
+([release workflow](.github/workflows/release.yml)) together with a GitHub release.
+
 ## Roadmap
 
 In progress: Plesk hosting servers. Multi-site mode is done; next are per-site purge
@@ -114,4 +126,13 @@ with templates ([plan](docs/design/plesk.md)).
 
 ## License
 
-Proprietary, all rights reserved, for now. A license will be chosen before the repository is made public.
+EdgeCache is source-available under the
+[PolyForm Noncommercial License 1.0.0](LICENSE.md).
+
+- **Free** for personal use, hobby projects, research, testing, and for charities,
+  schools, public research, health and government organizations.
+- **Commercial use needs a license from the author.** That includes a business running
+  it in front of its own website, and selling it or a service built on it. Contact the
+  author through [GitHub](https://github.com/comfuzio) to ask.
+
+Required Notice: Copyright (c) 2026 Comfuzio (https://github.com/comfuzio/edgecache)
