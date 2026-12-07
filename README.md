@@ -42,7 +42,11 @@ mark every page private, and then the gain is protection and static files only.
 - **Local copies of outside images:** YouTube, TikTok and social-media thumbnails are
   served from your own domain, with an optional click-to-play YouTube facade. Built so
   it can't be abused as an open proxy (signed URLs, SSRF-safe).
-- **Admin API:** stats, hottest URLs, purge by URL, prefix or all, and a manual warm-up.
+- **Many sites, one instance:** multi-site mode for hosting servers gives each site its
+  own cache rules, firewall, rate limits and RAM budget, with safer defaults for sites
+  you don't control, and reloads without losing the cache.
+- **Admin API:** stats, hottest URLs, purge by URL, prefix or all, a manual warm-up and
+  a reload.
 - **Safe rollout:** `EC_CACHE=false` turns it into a pure pass-through and works as a
   kill switch; `EC_FIREWALL_MODE=log` only logs what would be blocked.
 - **Small and dependency-free:** Go standard library only, an 18 MB distroless image,
@@ -75,7 +79,8 @@ Every response carries `X-Cache: HIT | MISS | STALE | STALE-ERROR | BYPASS | UNC
 | [Caching](docs/caching.md) | What is cached and for how long, cache keys, warming, purging, making your app cacheable |
 | [Firewall](docs/firewall.md) | Rules, client-IP handling, log mode, tuning |
 | [External images](docs/assets.md) | Local copies of third-party images and the YouTube facade |
-| [Admin API](docs/admin-api.md) | Stats, entries, purge, warm |
+| [Multi-site mode](docs/multisite.md) | Many sites behind one EdgeCache (hosting servers), per-site rules, reloads |
+| [Admin API](docs/admin-api.md) | Stats, entries, purge, warm, reload |
 | [Next.js](docs/nextjs.md) | What works today with Next.js App Router, and what it takes to cache pages |
 | [Operations](docs/operations.md) | Monitoring, logs, troubleshooting |
 | [Security model](docs/security.md) | What EdgeCache protects against, and what it doesn't |
@@ -93,6 +98,10 @@ docker compose -f bench/docker-compose.yml up --build --abort-on-container-exit 
 Requires Go 1.24+ (the image builds with Go 1.27).
 
 ## Roadmap
+
+In progress: Plesk hosting servers. Multi-site mode is done; next are per-site purge
+tokens with a WordPress plugin, sitemap warming for every site, and a Plesk sync tool
+with templates ([plan](docs/design/plesk.md)).
 
 1. Vary-aware cache keys, so Next.js App Router pages (`Vary: rsc, next-router-*`) can be cached.
 2. Limit cache misses per client IP (stops cache-busting with random query strings).

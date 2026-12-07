@@ -36,12 +36,23 @@ type Stats struct {
 	Uncacheable  atomic.Int64
 	OriginErrors atomic.Int64
 	Refreshes    atomic.Int64
+	UnknownHost  atomic.Int64
 }
+
+// Counter getters, so a request can count in its site and in the totals.
+func cHits(s *Stats) *atomic.Int64         { return &s.Hits }
+func cMisses(s *Stats) *atomic.Int64       { return &s.Misses }
+func cStale(s *Stats) *atomic.Int64        { return &s.Stale }
+func cStaleError(s *Stats) *atomic.Int64   { return &s.StaleError }
+func cBypass(s *Stats) *atomic.Int64       { return &s.Bypass }
+func cUncacheable(s *Stats) *atomic.Int64  { return &s.Uncacheable }
+func cOriginErrors(s *Stats) *atomic.Int64 { return &s.OriginErrors }
+func cRefreshes(s *Stats) *atomic.Int64    { return &s.Refreshes }
 
 type Proxy struct {
 	cfg       *config.Config
 	origin    *url.URL
-	cache     *cache.Cache
+	cache     *cache.Cache // the shared RAM pool
 	fw        *firewall.Firewall
 	assets    *assets.Assets
 	transport *http.Transport
@@ -49,13 +60,17 @@ type Proxy struct {
 	rp        *httputil.ReverseProxy
 	flights   flight.Group[*fetched]
 	backoff   sync.Map // cache key -> time.Time before which the origin is not asked again
+	sites     atomic.Pointer[table]
 	Stats     Stats
 
-	sessionCookies []string
-	ignoreParams   []string
-	bypassPaths    []string
-	maxObject      int64
-	maxBody        int64
+	maxBody int64
+}
+
+func (p *Proxy) count(s *site, c func(*Stats) *atomic.Int64) {
+	c(&p.Stats).Add(1)
+	if s != nil {
+		c(s.stats).Add(1)
+	}
 }
 
 // fetched is one origin answer, shared by every request that waited on it.
@@ -69,7 +84,11 @@ type fetched struct {
 }
 
 type decisionKey struct{}
+type siteKey struct{}
 
+// New builds the proxy. c is the shared RAM pool and fw the main firewall:
+// in single-site mode they serve the site; in multi-site mode they serve
+// sites without a pool of their own and hosts no site lists.
 func New(cfg *config.Config, c *cache.Cache, fw *firewall.Firewall, as *assets.Assets) (*Proxy, error) {
 	origin, err := url.Parse(cfg.Origin)
 	if err != nil {
@@ -77,18 +96,13 @@ func New(cfg *config.Config, c *cache.Cache, fw *firewall.Firewall, as *assets.A
 	}
 	p := &Proxy{
 		cfg: cfg, origin: origin, cache: c, fw: fw, assets: as,
-		maxObject: int64(cfg.Cache.MaxObjectMB) << 20,
-		maxBody:   int64(cfg.MaxBodyMB) << 20,
+		maxBody: int64(cfg.MaxBodyMB) << 20,
 	}
-	for _, s := range cfg.Cache.SessionCookies {
-		p.sessionCookies = append(p.sessionCookies, strings.ToLower(s))
+	t, err := p.buildTable(cfg, nil)
+	if err != nil {
+		return nil, err
 	}
-	for _, s := range cfg.Cache.IgnoreQueryParams {
-		p.ignoreParams = append(p.ignoreParams, strings.ToLower(s))
-	}
-	for _, s := range cfg.Cache.BypassPaths {
-		p.bypassPaths = append(p.bypassPaths, strings.ToLower(s))
-	}
+	p.sites.Store(t)
 	p.transport = &http.Transport{
 		Proxy:                 nil,
 		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -113,7 +127,8 @@ func New(cfg *config.Config, c *cache.Cache, fw *firewall.Firewall, as *assets.A
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			p.Stats.OriginErrors.Add(1)
+			s, _ := r.Context().Value(siteKey{}).(*site)
+			p.count(s, cOriginErrors)
 			http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		},
 	}
@@ -121,7 +136,14 @@ func New(cfg *config.Config, c *cache.Cache, fw *firewall.Firewall, as *assets.A
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	d := p.fw.Check(r)
+	host := hostOnly(r.Host)
+	s := p.sites.Load().lookup(host)
+	if s == nil {
+		p.Stats.UnknownHost.Add(1)
+		http.Error(w, http.StatusText(http.StatusMisdirectedRequest), http.StatusMisdirectedRequest)
+		return
+	}
+	d := s.fw.Check(r)
 	if !d.Allowed {
 		http.Error(w, http.StatusText(d.Status), d.Status)
 		return
@@ -130,42 +152,42 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.assets.ServeHTTP(w, r)
 		return
 	}
-	r = r.WithContext(context.WithValue(r.Context(), decisionKey{}, d))
-	if !p.cfg.Cache.Enabled || p.bypassReason(r) != "" {
-		p.Stats.Bypass.Add(1)
+	ctx := context.WithValue(r.Context(), decisionKey{}, d)
+	r = r.WithContext(context.WithValue(ctx, siteKey{}, s))
+	if !s.cfg.Enabled || s.bypassReason(r) != "" {
+		p.count(s, cBypass)
 		p.pass(w, r)
 		return
 	}
 
-	host := hostOnly(r.Host)
-	pq := normalizePath(r.URL, p.ignoreParams)
+	pq := normalizePath(r.URL, s.ignoreParams)
 	key := d.Proto + "://" + host + pq
 	now := time.Now()
 
-	stale := p.cache.Get(key)
+	stale := s.store.Get(key)
 	if stale != nil {
 		switch {
 		case now.Before(stale.FreshUntil):
 			stale.Hit()
-			p.Stats.Hits.Add(1)
+			p.count(s, cHits)
 			cache.Write(w, r, stale, "HIT")
 			return
 		case now.Before(stale.StaleUntil):
 			stale.Hit()
-			p.Stats.Stale.Add(1)
-			p.revalidate(d.Proto, host, pq)
+			p.count(s, cStale)
+			p.revalidate(s, d.Proto, host, pq)
 			cache.Write(w, r, stale, "STALE")
 			return
 		case now.Before(stale.ErrorUntil) && p.inBackoff(key, now):
 			// The origin just failed for this page: don't ask again yet.
-			p.Stats.StaleError.Add(1)
+			p.count(s, cStaleError)
 			cache.Write(w, r, stale, "STALE-ERROR")
 			return
 		}
 	}
 
 	f, err, leader := p.flights.Do(key, func() (*fetched, error) {
-		f, err := p.fetch(d.Proto, host, pq, r.Header, d.ClientIP.String())
+		f, err := p.fetch(s, d.Proto, host, pq, r.Header, d.ClientIP.String())
 		p.noteResult(key, f, err)
 		return f, err
 	})
@@ -173,44 +195,44 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err == nil && f.stream != nil && leader {
 			f.stream.Body.Close()
 		}
-		p.Stats.StaleError.Add(1)
+		p.count(s, cStaleError)
 		cache.Write(w, r, stale, "STALE-ERROR")
 		return
 	}
 	switch {
 	case err != nil:
-		p.Stats.OriginErrors.Add(1)
+		p.count(s, cOriginErrors)
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 	case f.stream != nil:
-		p.Stats.Uncacheable.Add(1)
+		p.count(s, cUncacheable)
 		if leader {
 			p.streamLarge(w, r, f)
 		} else {
 			p.pass(w, r)
 		}
 	case f.cacheable:
-		p.Stats.Misses.Add(1)
+		p.count(s, cMisses)
 		cache.Write(w, r, f.entry, "MISS")
 	case leader:
 		// Not shareable (Set-Cookie, private...): only the request that
 		// fetched it may have it.
-		p.Stats.Uncacheable.Add(1)
+		p.count(s, cUncacheable)
 		cache.Write(w, r, f.entry, "UNCACHEABLE")
 	default:
-		p.Stats.Uncacheable.Add(1)
+		p.count(s, cUncacheable)
 		p.pass(w, r)
 	}
 }
 
 // fetch asks the origin for a page as an anonymous visitor and stores the
 // answer when it may be shared.
-func (p *Proxy) fetch(scheme, host, pq string, client http.Header, clientIP string) (*fetched, error) {
+func (p *Proxy) fetch(s *site, scheme, host, pq string, client http.Header, clientIP string) (*fetched, error) {
 	// The timeout covers headers and buffered bodies; a large file that is
 	// streamed on gets no deadline (the timer is stopped), so slow downloads
 	// are not cut off.
 	ctx, cancel := context.WithCancel(context.Background())
 	timer := time.AfterFunc(p.cfg.OriginTimeout.Duration, cancel)
-	target := strings.TrimRight(p.origin.String(), "/") + pq
+	target := strings.TrimRight(s.origin.String(), "/") + pq
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		cancel()
@@ -240,19 +262,19 @@ func (p *Proxy) fetch(scheme, host, pq string, client http.Header, clientIP stri
 		cancel()
 		return nil, err
 	}
-	cacheable, ttl := responsePolicy(&p.cfg.Cache, resp, pq)
-	if resp.ContentLength > p.maxObject {
+	cacheable, ttl := responsePolicy(&s.cfg, resp, pq)
+	if resp.ContentLength > s.maxObject {
 		timer.Stop()
 		resp.Body = cancelOnClose{resp.Body, cancel}
 		return &fetched{stream: resp}, nil
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, p.maxObject+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, s.maxObject+1))
 	if err != nil {
 		resp.Body.Close()
 		cancel()
 		return nil, err
 	}
-	if int64(len(body)) > p.maxObject {
+	if int64(len(body)) > s.maxObject {
 		timer.Stop()
 		resp.Body = cancelOnClose{resp.Body, cancel}
 		return &fetched{stream: resp, prefix: body}, nil
@@ -261,12 +283,12 @@ func (p *Proxy) fetch(scheme, host, pq string, client http.Header, clientIP stri
 	resp.Body.Close()
 	cancel()
 
-	e := p.buildEntry(scheme, host, pq, resp, body, cacheable, ttl)
+	e := p.buildEntry(s, scheme, host, pq, resp, body, cacheable, ttl)
 	key := scheme + "://" + host + pq
 	if cacheable {
-		p.cache.Set(e)
+		s.store.Set(e)
 	} else if resp.StatusCode < 500 {
-		p.cache.Delete(key) // the page stopped being cacheable
+		s.store.Delete(key) // the page stopped being cacheable
 	}
 	return &fetched{entry: e, cacheable: cacheable}, nil
 }
@@ -276,7 +298,7 @@ var hopHeaders = []string{
 	"Te", "Trailer", "Transfer-Encoding", "Upgrade", "Content-Length", "Date", "Age",
 }
 
-func (p *Proxy) buildEntry(scheme, host, pq string, resp *http.Response, body []byte, cacheable bool, ttl time.Duration) *cache.Entry {
+func (p *Proxy) buildEntry(s *site, scheme, host, pq string, resp *http.Response, body []byte, cacheable bool, ttl time.Duration) *cache.Entry {
 	h := resp.Header.Clone()
 	for _, f := range h.Values("Connection") {
 		for _, name := range strings.Split(f, ",") {
@@ -306,8 +328,8 @@ func (p *Proxy) buildEntry(scheme, host, pq string, resp *http.Response, body []
 	}
 	e.ETag = cache.ETagFor(e.Body)
 	e.FreshUntil = now.Add(ttl)
-	e.StaleUntil = e.FreshUntil.Add(p.cfg.Cache.StaleWhileRevalidate.Duration)
-	e.ErrorUntil = e.FreshUntil.Add(p.cfg.Cache.StaleIfError.Duration)
+	e.StaleUntil = e.FreshUntil.Add(s.cfg.StaleWhileRevalidate.Duration)
+	e.ErrorUntil = e.FreshUntil.Add(s.cfg.StaleIfError.Duration)
 	return e
 }
 
@@ -364,50 +386,51 @@ func (p *Proxy) sweepBackoff(now time.Time) {
 
 // revalidate refreshes a key in the background unless that is already
 // running or the origin failed for it moments ago.
-func (p *Proxy) revalidate(scheme, host, pq string) {
+func (p *Proxy) revalidate(s *site, scheme, host, pq string) {
 	key := scheme + "://" + host + pq
 	if p.flights.InFlight(key) || p.inBackoff(key, time.Now()) {
 		return
 	}
-	go p.refresh(scheme, host, pq)
+	go p.refresh(s, scheme, host, pq)
 }
 
-func (p *Proxy) refresh(scheme, host, pq string) error {
+func (p *Proxy) refresh(s *site, scheme, host, pq string) error {
 	key := scheme + "://" + host + pq
 	if p.inBackoff(key, time.Now()) {
 		return errBackoff
 	}
 	f, err, leader := p.flights.Do(key, func() (*fetched, error) {
-		f, err := p.fetch(scheme, host, pq, http.Header{}, "")
+		f, err := p.fetch(s, scheme, host, pq, http.Header{}, "")
 		p.noteResult(key, f, err)
 		return f, err
 	})
 	if err != nil {
-		p.Stats.OriginErrors.Add(1)
+		p.count(s, cOriginErrors)
 		return err
 	}
 	if f.stream != nil && leader {
 		f.stream.Body.Close()
 	}
-	p.Stats.Refreshes.Add(1)
+	p.count(s, cRefreshes)
 	return nil
 }
 
 // Prefetch puts a page in RAM unless a fresh copy is already there. The warmer
 // calls it so pages are ready before anyone asks.
 func (p *Proxy) Prefetch(scheme, host, pq string) error {
-	if !p.cfg.Cache.Enabled {
+	s := p.sites.Load().lookup(hostOnly(host))
+	if s == nil || !s.cfg.Enabled {
 		return nil
 	}
 	u, err := url.ParseRequestURI(pq)
 	if err != nil {
 		return err
 	}
-	pq = normalizePath(u, p.ignoreParams)
-	if e := p.cache.Get(scheme + "://" + host + pq); e != nil && time.Now().Before(e.FreshUntil) {
+	pq = normalizePath(u, s.ignoreParams)
+	if e := s.store.Get(scheme + "://" + host + pq); e != nil && time.Now().Before(e.FreshUntil) {
 		return nil
 	}
-	return p.refresh(scheme, host, pq)
+	return p.refresh(s, scheme, host, pq)
 }
 
 // RefreshAhead re-fetches pages that were read since they were stored and
@@ -416,19 +439,26 @@ func (p *Proxy) Prefetch(scheme, host, pq string) error {
 func (p *Proxy) RefreshAhead(ctx context.Context, workers int) int {
 	now := time.Now()
 	p.sweepBackoff(now)
-	var due []*cache.Entry
-	p.cache.Range(func(e *cache.Entry) bool {
+	t := p.sites.Load()
+	type job struct {
+		s *site
+		e *cache.Entry
+	}
+	var due []job
+	p.Range(func(e *cache.Entry) bool {
 		if e.Host == "" || e.Hits() == 0 || !now.Before(e.StaleUntil) {
 			return true
 		}
 		if now.After(e.FreshUntil.Add(-e.TTL() / 4)) {
-			due = append(due, e)
+			if s := t.lookup(e.Host); s != nil && s.cfg.Enabled {
+				due = append(due, job{s, e})
+			}
 		}
 		return true
 	})
 	sem := make(chan struct{}, max(workers, 1))
 	var wg sync.WaitGroup
-	for _, e := range due {
+	for _, j := range due {
 		if ctx.Err() != nil {
 			break
 		}
@@ -436,16 +466,35 @@ func (p *Proxy) RefreshAhead(ctx context.Context, workers int) int {
 		wg.Add(1)
 		go func() {
 			defer func() { <-sem; wg.Done() }()
-			p.refresh(e.Scheme, e.Host, e.PathQuery)
+			p.refresh(j.s, j.e.Scheme, j.e.Host, j.e.PathQuery)
 		}()
 	}
 	wg.Wait()
 	return len(due)
 }
 
+// Run does the proxy's background housekeeping until ctx ends: pruning the
+// rate limiters of every site's firewall.
+func (p *Proxy) Run(ctx context.Context) {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			p.pruneLimiters(now)
+		}
+	}
+}
+
 // OriginGet fetches a raw document (a sitemap) from the origin, uncached.
 func (p *Proxy) OriginGet(ctx context.Context, host, pq string, limit int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(p.origin.String(), "/")+pq, nil)
+	origin := p.origin
+	if s := p.sites.Load().lookup(hostOnly(host)); s != nil {
+		origin = s.origin
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(origin.String(), "/")+pq, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -467,7 +516,12 @@ func (p *Proxy) OriginGet(ctx context.Context, host, pq string, limit int64) ([]
 
 // KeyFor returns the cache key a URL is stored under.
 func (p *Proxy) KeyFor(u *url.URL) string {
-	return u.Scheme + "://" + hostOnly(u.Host) + normalizePath(u, p.ignoreParams)
+	host := hostOnly(u.Host)
+	var ignore []string
+	if s := p.sites.Load().lookup(host); s != nil {
+		ignore = s.ignoreParams
+	}
+	return u.Scheme + "://" + host + normalizePath(u, ignore)
 }
 
 func (p *Proxy) pass(w http.ResponseWriter, r *http.Request) {
@@ -487,7 +541,11 @@ func (p *Proxy) pass(w http.ResponseWriter, r *http.Request) {
 // visitor are replaced with ones we checked, so the origin cannot be fooled
 // about the client IP.
 func (p *Proxy) rewritePass(pr *httputil.ProxyRequest) {
-	pr.SetURL(p.origin)
+	origin := p.origin
+	if s, _ := pr.In.Context().Value(siteKey{}).(*site); s != nil {
+		origin = s.origin
+	}
+	pr.SetURL(origin)
 	if p.cfg.PreserveHost {
 		pr.Out.Host = pr.In.Host
 	}

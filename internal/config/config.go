@@ -3,6 +3,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -59,6 +60,38 @@ type Config struct {
 	Firewall FirewallConfig `json:"firewall"`
 	Warm     WarmConfig     `json:"warm"`
 	Assets   AssetsConfig   `json:"assets"`
+
+	// Sites turns on multi-site (hosting) mode: one EdgeCache in front of many
+	// sites, each with its own settings. SitesFile holds more sites in a file
+	// of its own ({"sites": [...]}) that a tool can rewrite and EdgeCache can
+	// reload without a restart.
+	Sites     []Site `json:"sites"`
+	SitesFile string `json:"sites_file"`
+	// UnknownHosts, in multi-site mode, decides what happens to a request for
+	// a host no site lists: "pass" (default) sends it to the origin uncached
+	// behind the server-wide firewall; "reject" answers 421.
+	UnknownHosts string `json:"unknown_hosts"`
+}
+
+// Site is one website in multi-site mode. Cache and Firewall hold only the
+// settings that differ from the server-wide ones, e.g. {"aggressive": true}.
+type Site struct {
+	Name     string          `json:"name"`
+	Hosts    []string        `json:"hosts"`
+	Origin   string          `json:"origin"`
+	MemoryMB int             `json:"memory_mb"`
+	Cache    json.RawMessage `json:"cache"`
+	Firewall json.RawMessage `json:"firewall"`
+}
+
+// ResolvedSite is a Site with every setting filled in.
+type ResolvedSite struct {
+	Name     string
+	Hosts    []string
+	Origin   string
+	MemoryMB int
+	Cache    CacheConfig
+	Firewall FirewallConfig
 }
 
 type CacheConfig struct {
@@ -84,6 +117,13 @@ type CacheConfig struct {
 	// SessionCookies: a request carrying a cookie whose name contains any of
 	// these goes straight to the origin and is never cached.
 	SessionCookies []string `json:"session_cookies"`
+	// CookiePolicy "session" (default) bypasses the cache only for the
+	// SessionCookies above. "any" bypasses it for every cookie except
+	// AllowCookies (analytics and consent): the safe choice for sites whose
+	// login cookie names you do not know. Multi-site mode defaults to "any".
+	CookiePolicy string `json:"cookie_policy"`
+	// AllowCookies are the cookies "any" ignores. "_ga*" matches a prefix.
+	AllowCookies []string `json:"allow_cookies"`
 	// IgnoreQueryParams are dropped from the cache key and the origin request
 	// (tracking parameters). "utm_*" matches a prefix.
 	IgnoreQueryParams []string `json:"ignore_query_params"`
@@ -171,6 +211,13 @@ func Defaults() *Config {
 				"wordpress_logged_in", "wp-postpass", "comment_author",
 				"woocommerce", "cart", "__host-", "__secure-",
 			},
+			CookiePolicy: "session",
+			AllowCookies: []string{
+				"_ga*", "_gid", "_gat*", "_gcl_*", "__utm*", "_fbp", "_fbc", "_hj*",
+				"_clck", "_clsk", "_pk_*", "_tt_*", "_ttp", "_pin_*", "_uet*",
+				"cookieyes-consent", "cookielawinfo*", "cmplz_*", "cookie_notice_accepted",
+				"borlabs-cookie", "euconsent*", "cookieconsent_status",
+			},
 			IgnoreQueryParams: []string{
 				"utm_*", "fbclid", "gclid", "gbraid", "wbraid", "msclkid", "dclid",
 				"mc_cid", "mc_eid", "_ga", "_gl", "yclid", "igshid", "ttclid", "twclid",
@@ -217,13 +264,32 @@ func Defaults() *Config {
 }
 
 // Load builds the config from defaults, an optional JSON file and EC_* env.
+//
+// When sites are configured (multi-site mode), hosting defaults are applied
+// before the file and env, so anything set explicitly still wins.
 func Load(path string) (*Config, error) {
 	c := Defaults()
+	var b []byte
 	if path != "" {
-		b, err := os.ReadFile(path)
-		if err != nil {
+		var err error
+		if b, err = os.ReadFile(path); err != nil {
 			return nil, fmt.Errorf("read config: %w", err)
 		}
+		var probe struct {
+			Sites     []json.RawMessage `json:"sites"`
+			SitesFile string            `json:"sites_file"`
+		}
+		if err := json.Unmarshal(b, &probe); err != nil {
+			return nil, fmt.Errorf("parse config %s: %w", path, err)
+		}
+		if len(probe.Sites) > 0 || probe.SitesFile != "" {
+			c.applyHostingDefaults()
+		}
+	}
+	if v := os.Getenv("EC_SITES_FILE"); v != "" {
+		c.applyHostingDefaults()
+	}
+	if b != nil {
 		if err := json.Unmarshal(b, c); err != nil {
 			return nil, fmt.Errorf("parse config %s: %w", path, err)
 		}
@@ -231,7 +297,39 @@ func Load(path string) (*Config, error) {
 	if err := c.applyEnv(); err != nil {
 		return nil, err
 	}
+	if c.SitesFile != "" {
+		if err := c.loadSitesFile(); err != nil {
+			return nil, err
+		}
+	}
 	return c, c.Validate()
+}
+
+// MultiSite reports whether sites are configured.
+func (c *Config) MultiSite() bool { return len(c.Sites) > 0 || c.SitesFile != "" }
+
+// applyHostingDefaults makes the defaults safe for sites we do not control.
+func (c *Config) applyHostingDefaults() {
+	c.Cache.Aggressive = false
+	c.Cache.CookiePolicy = "any"
+	c.Warm.Enabled = false // sitemap warming is per site in a later version
+}
+
+func (c *Config) loadSitesFile() error {
+	b, err := os.ReadFile(c.SitesFile)
+	if err != nil {
+		return fmt.Errorf("read sites file: %w", err)
+	}
+	var f struct {
+		Sites []Site `json:"sites"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&f); err != nil {
+		return fmt.Errorf("parse sites file %s: %w", c.SitesFile, err)
+	}
+	c.Sites = append(c.Sites, f.Sites...)
+	return nil
 }
 
 func (c *Config) applyEnv() error {
@@ -291,6 +389,10 @@ func (c *Config) applyEnv() error {
 	boolean("EC_AGGRESSIVE", &c.Cache.Aggressive)
 	list("EC_SESSION_COOKIES", &c.Cache.SessionCookies)
 	list("EC_BYPASS_PATHS", &c.Cache.BypassPaths)
+	str("EC_COOKIE_POLICY", &c.Cache.CookiePolicy)
+	list("EC_ALLOW_COOKIES", &c.Cache.AllowCookies)
+	str("EC_SITES_FILE", &c.SitesFile)
+	str("EC_UNKNOWN_HOSTS", &c.UnknownHosts)
 
 	boolean("EC_CLOUDFLARE_ONLY", &c.Firewall.CloudflareOnly)
 	str("EC_FIREWALL_MODE", &c.Firewall.Mode)
@@ -328,18 +430,27 @@ func (c *Config) Validate() error {
 		c.SiteHost = u.Hostname()
 	}
 	c.SiteHost = strings.ToLower(c.SiteHost)
-	if len(c.AllowedHosts) == 0 && c.SiteHost != u.Hostname() {
+	if c.MultiSite() {
+		// Each site lists its own hosts; unknown_hosts covers the rest.
+		c.AllowedHosts = nil
+	} else if len(c.AllowedHosts) == 0 && c.SiteHost != u.Hostname() {
 		c.AllowedHosts = []string{c.SiteHost, "www." + strings.TrimPrefix(c.SiteHost, "www.")}
 	}
 	if c.SiteScheme != "http" && c.SiteScheme != "https" {
 		return fmt.Errorf("site_scheme must be http or https")
 	}
-	switch c.Firewall.Mode = strings.ToLower(c.Firewall.Mode); c.Firewall.Mode {
+	switch c.UnknownHosts = strings.ToLower(c.UnknownHosts); c.UnknownHosts {
 	case "":
-		c.Firewall.Mode = "enforce"
-	case "enforce", "log":
+		c.UnknownHosts = "pass"
+	case "pass", "reject":
 	default:
-		return fmt.Errorf("firewall.mode must be enforce or log")
+		return fmt.Errorf("unknown_hosts must be pass or reject")
+	}
+	if err := normalizeFirewall(&c.Firewall); err != nil {
+		return err
+	}
+	if err := normalizeCache(&c.Cache); err != nil {
+		return err
 	}
 	switch c.FrameOptions = strings.ToUpper(c.FrameOptions); c.FrameOptions {
 	case "", "SAMEORIGIN", "DENY":
@@ -358,7 +469,113 @@ func (c *Config) Validate() error {
 	if c.Warm.Interval.Duration < time.Minute {
 		c.Warm.Interval.Duration = time.Minute
 	}
+	if _, err := c.ResolveSites(); err != nil {
+		return err
+	}
 	return nil
+}
+
+func normalizeFirewall(f *FirewallConfig) error {
+	switch f.Mode = strings.ToLower(f.Mode); f.Mode {
+	case "":
+		f.Mode = "enforce"
+	case "enforce", "log":
+	default:
+		return fmt.Errorf("firewall.mode must be enforce or log")
+	}
+	return nil
+}
+
+func normalizeCache(cc *CacheConfig) error {
+	switch cc.CookiePolicy = strings.ToLower(cc.CookiePolicy); cc.CookiePolicy {
+	case "":
+		cc.CookiePolicy = "session"
+	case "session", "any":
+	default:
+		return fmt.Errorf("cache.cookie_policy must be session or any")
+	}
+	return nil
+}
+
+// ResolveSites fills in every site's settings from the server-wide ones and
+// checks them. It returns nil in single-site mode.
+func (c *Config) ResolveSites() ([]ResolvedSite, error) {
+	var out []ResolvedSite
+	seenName := map[string]bool{}
+	seenHost := map[string]string{}
+	for i, s := range c.Sites {
+		r := ResolvedSite{Name: strings.TrimSpace(s.Name), Origin: s.Origin, MemoryMB: s.MemoryMB}
+		for _, h := range s.Hosts {
+			if h = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), ".")); h != "" {
+				r.Hosts = append(r.Hosts, h)
+			}
+		}
+		if len(r.Hosts) == 0 {
+			return nil, fmt.Errorf("sites[%d]: hosts is required", i)
+		}
+		if r.Name == "" {
+			r.Name = r.Hosts[0]
+		}
+		where := fmt.Sprintf("site %q", r.Name)
+		if seenName[r.Name] {
+			return nil, fmt.Errorf("%s: name used twice", where)
+		}
+		seenName[r.Name] = true
+		for _, h := range r.Hosts {
+			if strings.Contains(h, "*") && (!strings.HasPrefix(h, "*.") || strings.Count(h, "*") > 1 || len(h) < 4) {
+				return nil, fmt.Errorf("%s: host %q: wildcards look like *.example.com", where, h)
+			}
+			if other, dup := seenHost[h]; dup {
+				return nil, fmt.Errorf("%s: host %q is already listed by site %q", where, h, other)
+			}
+			seenHost[h] = r.Name
+		}
+		if r.Origin != "" {
+			u, err := url.Parse(r.Origin)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return nil, fmt.Errorf("%s: origin %q must be an http(s) URL", where, r.Origin)
+			}
+		}
+		if r.MemoryMB != 0 && r.MemoryMB < 8 {
+			return nil, fmt.Errorf("%s: memory_mb must be 0 (shared pool) or at least 8", where)
+		}
+		if err := overlay(c.Cache, s.Cache, &r.Cache); err != nil {
+			return nil, fmt.Errorf("%s: cache: %w", where, err)
+		}
+		if err := overlay(c.Firewall, s.Firewall, &r.Firewall); err != nil {
+			return nil, fmt.Errorf("%s: firewall: %w", where, err)
+		}
+		if !c.Cache.Enabled {
+			r.Cache.Enabled = false // the server-wide switch is a kill switch for every site
+		}
+		if err := normalizeCache(&r.Cache); err != nil {
+			return nil, fmt.Errorf("%s: %w", where, err)
+		}
+		if err := normalizeFirewall(&r.Firewall); err != nil {
+			return nil, fmt.Errorf("%s: %w", where, err)
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// overlay copies base into dst (deeply, through JSON, so no slice is shared)
+// and then applies the site's overrides. Unknown fields are an error: a typo
+// in a site's settings must not silently fall back to the defaults.
+func overlay[T any](base T, override json.RawMessage, dst *T) error {
+	b, err := json.Marshal(base)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(b, dst); err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(override)) == 0 || string(bytes.TrimSpace(override)) == "null" {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(override))
+	dec.DisallowUnknownFields()
+	return dec.Decode(dst)
 }
 
 func splitList(v string) []string {

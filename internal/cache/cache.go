@@ -174,6 +174,25 @@ func (c *Cache) DeletePrefix(prefix string) int {
 	return n
 }
 
+// DeleteFunc removes every entry for which match returns true.
+func (c *Cache) DeleteFunc(match func(*Entry) bool) int {
+	n := 0
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		for k, el := range s.items {
+			if e := el.Value.(*Entry); match(e) {
+				s.lru.Remove(el)
+				delete(s.items, k)
+				c.used.Add(-e.size)
+				n++
+			}
+		}
+		s.mu.Unlock()
+	}
+	return n
+}
+
 // Range calls fn for a snapshot of all entries; fn runs without locks held.
 func (c *Cache) Range(fn func(*Entry) bool) {
 	for i := range c.shards {

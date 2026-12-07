@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0 (unreleased)
+
+- **Multi-site mode** for hosting servers ([docs](docs/multisite.md)): `sites` and
+  `sites_file` list many sites behind one instance, each with its own hosts (exact or
+  `*.example.com`), origin, cache and firewall overrides, and optionally its own RAM
+  pool (`memory_mb`).
+- Safer defaults in multi-site mode: `aggressive` off, `cookie_policy: any` (any cookie
+  except analytics/consent bypasses the cache), sitemap warming off.
+- New `cache.cookie_policy` and `cache.allow_cookies`, usable in single-site mode too.
+- `unknown_hosts`: pass hosts no site lists through uncached, or refuse them with `421`.
+- Firewall and rate limits per site; Cloudflare's ranges are shared.
+- Reload without a restart: `SIGHUP` or `POST /reload`. Sites keep their cached pages;
+  hosts that leave a site are purged; an invalid config is refused.
+- `/stats` → `sites` with per-site counters; totals cover every pool.
+- Design and plan for Plesk servers: [docs/design/plesk.md](docs/design/plesk.md).
+
 ## 0.2.0 (2026-12-03)
 
 - **Safe rollout switches:** `EC_CACHE=false` makes EdgeCache a pure pass-through with

@@ -26,6 +26,10 @@ token is compared in constant time. Wrong or missing token: `401`.
 }
 ```
 
+In [multi-site mode](multisite.md#what-to-check-in-stats), `cache`, `requests` and
+`firewall` are totals over every site, and `sites` breaks them down per site.
+`requests.unknown_host` counts requests refused with `unknown_hosts: reject`.
+
 `hit_ratio` = (hit + stale) / (hit + stale + miss). Bypassed and uncacheable requests
 aren't part of it, so also compare `bypass` with the total to see how much traffic the
 cache can't help with.
@@ -64,3 +68,13 @@ curl -fsS -X POST http://edgecache:9090/purge \
 
 Starts a sitemap crawl in the background. Answer: `202`. If one is already running,
 the request does nothing. Results show in `/stats` → `warm`.
+
+## `POST /reload`
+
+Re-reads the config file and the sites file and swaps in the new sites and rules,
+keeping cached pages (same as `SIGHUP`). Answer: `{"status": "reloaded"}`, or `400`
+with `{"error": "…"}` if the new config is invalid, in which case nothing changes. See
+[what a reload applies](multisite.md#reloading-without-a-restart).
+
+In multi-site mode, `purge` with `all` or `prefix` covers every site's pool, and `url`
+finds the pool of that URL's site.

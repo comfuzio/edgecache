@@ -28,7 +28,7 @@ var staticExt = map[string]bool{
 // bypassReason says why a request must go straight to the origin, or "".
 // Client Cache-Control headers are ignored on purpose: otherwise anyone could
 // skip the cache (and load the origin) by pressing reload.
-func (p *Proxy) bypassReason(r *http.Request) string {
+func (p *site) bypassReason(r *http.Request) string {
 	switch {
 	case r.Method != http.MethodGet && r.Method != http.MethodHead:
 		return "method"
@@ -51,6 +51,11 @@ func (p *Proxy) bypassReason(r *http.Request) string {
 			if strings.Contains(name, s) {
 				return "session"
 			}
+		}
+		// cookie_policy "any": a cookie we cannot tell apart from a login
+		// is treated as one.
+		if p.anyCookie && !ignored(name, p.allowCookies) {
+			return "cookie"
 		}
 	}
 	return ""

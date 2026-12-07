@@ -36,7 +36,7 @@ type Firewall struct {
 	cfg         config.FirewallConfig
 	allow, deny []netip.Prefix
 	trusted     []netip.Prefix
-	cf          atomic.Pointer[[]netip.Prefix]
+	cf          *atomic.Pointer[[]netip.Prefix]
 	hosts       map[string]bool
 	methods     map[string]bool
 	blockPaths  []string
@@ -47,6 +47,8 @@ type Firewall struct {
 	logOnly     bool
 	logWindow   atomic.Int64
 	logCount    atomic.Int64
+	// refreshAlways: some site sharing these ranges is Cloudflare-only.
+	refreshAlways atomic.Bool
 
 	// Logf receives "would block" lines in log mode.
 	Logf         func(msg string, args ...any)
@@ -60,6 +62,7 @@ func New(cfg config.FirewallConfig, allowedHosts []string) (*Firewall, error) {
 		hosts:        map[string]bool{},
 		methods:      map[string]bool{},
 		blocked:      map[string]*atomic.Int64{},
+		cf:           new(atomic.Pointer[[]netip.Prefix]),
 		cfRefreshURL: [2]string{"https://www.cloudflare.com/ips-v4", "https://www.cloudflare.com/ips-v6"},
 	}
 	var err error
@@ -97,6 +100,22 @@ func New(cfg config.FirewallConfig, allowedHosts []string) (*Firewall, error) {
 	}
 	return f, nil
 }
+
+// ShareRanges makes f use g's Cloudflare IP list, so one daily refresh (by
+// g.Run) serves every site's firewall.
+func (f *Firewall) ShareRanges(g *Firewall) { f.cf = g.cf }
+
+// Prune forgets idle rate-limit buckets. Run does this for the firewall it
+// runs; firewalls without their own Run need it called.
+func (f *Firewall) Prune(now time.Time) {
+	if f.limiter != nil {
+		f.limiter.prune(now)
+	}
+}
+
+// NeedsCloudflare makes Run refresh Cloudflare's IP list even when this
+// firewall is not in Cloudflare-only mode itself (a site's is).
+func (f *Firewall) NeedsCloudflare() { f.refreshAlways.Store(true) }
 
 func (f *Firewall) block(r *http.Request, d Decision, status int, reason string) Decision {
 	f.blocked[reason].Add(1)
@@ -272,7 +291,8 @@ func (f *Firewall) Run(ctx context.Context, logf func(string, ...any)) {
 	defer prune.Stop()
 	refresh := time.NewTicker(24 * time.Hour)
 	defer refresh.Stop()
-	if f.cfg.CloudflareOnly {
+	needCF := func() bool { return f.cfg.CloudflareOnly || f.refreshAlways.Load() }
+	if needCF() {
 		f.refreshCloudflare(ctx, logf)
 	}
 	for {
@@ -280,11 +300,9 @@ func (f *Firewall) Run(ctx context.Context, logf func(string, ...any)) {
 		case <-ctx.Done():
 			return
 		case now := <-prune.C:
-			if f.limiter != nil {
-				f.limiter.prune(now)
-			}
+			f.Prune(now)
 		case <-refresh.C:
-			if f.cfg.CloudflareOnly {
+			if needCF() {
 				f.refreshCloudflare(ctx, logf)
 			}
 		}

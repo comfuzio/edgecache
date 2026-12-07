@@ -16,20 +16,19 @@ import (
 
 	"github.com/comfuzio/edgecache/internal/assets"
 	"github.com/comfuzio/edgecache/internal/cache"
-	"github.com/comfuzio/edgecache/internal/firewall"
 	"github.com/comfuzio/edgecache/internal/proxy"
 	"github.com/comfuzio/edgecache/internal/warmer"
 )
 
 type Server struct {
-	Token    string
-	Cache    *cache.Cache
-	Proxy    *proxy.Proxy
-	Firewall *firewall.Firewall
-	Assets   *assets.Assets
-	Warmer   *warmer.Warmer
-	Started  time.Time
-	Ctx      context.Context
+	Token   string
+	Proxy   *proxy.Proxy
+	Assets  *assets.Assets
+	Warmer  *warmer.Warmer
+	Started time.Time
+	Ctx     context.Context
+	// Reload re-reads the config and swaps in the new sites (POST /reload).
+	Reload func() error
 }
 
 func (s *Server) Handler() http.Handler {
@@ -39,7 +38,20 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /entries", s.auth(s.entries))
 	mux.HandleFunc("POST /purge", s.auth(s.purge))
 	mux.HandleFunc("POST /warm", s.auth(s.warm))
+	mux.HandleFunc("POST /reload", s.auth(s.reload))
 	return mux
+}
+
+func (s *Server) reload(w http.ResponseWriter, r *http.Request) {
+	if s.Reload == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "reload is not available"})
+		return
+	}
+	if err := s.Reload(); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "reloaded"})
 }
 
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
@@ -64,23 +76,15 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
-	ps := &s.Proxy.Stats
-	hits, stale, misses := ps.Hits.Load(), ps.Stale.Load(), ps.Misses.Load()
-	ratio := 0.0
-	if total := hits + stale + misses; total > 0 {
-		ratio = float64(hits+stale) / float64(total)
-	}
 	out := map[string]any{
-		"uptime": time.Since(s.Started).Round(time.Second).String(),
-		"cache":  s.Cache.Stats(),
-		"requests": map[string]any{
-			"hit": hits, "stale": stale, "miss": misses, "hit_ratio": ratio,
-			"stale_on_error": ps.StaleError.Load(), "bypass": ps.Bypass.Load(),
-			"uncacheable": ps.Uncacheable.Load(), "origin_errors": ps.OriginErrors.Load(),
-			"background_refreshes": ps.Refreshes.Load(),
-		},
-		"firewall": s.Firewall.Stats(),
+		"uptime":   time.Since(s.Started).Round(time.Second).String(),
+		"cache":    s.Proxy.CacheStats(),
+		"requests": s.Proxy.Stats.Map(),
+		"firewall": s.Proxy.FirewallStats(),
 		"warm":     s.Warmer.Last(),
+	}
+	if sites := s.Proxy.SitesStats(); sites != nil {
+		out["sites"] = sites
 	}
 	if s.Assets != nil {
 		out["assets"] = s.Assets.Stats()
@@ -105,7 +109,7 @@ func (s *Server) entries(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	var list []entryInfo
-	s.Cache.Range(func(e *cache.Entry) bool {
+	s.Proxy.Range(func(e *cache.Entry) bool {
 		list = append(list, entryInfo{
 			Key: e.Key, Status: e.Status, Hits: e.Hits(), Bytes: e.Size(),
 			Age:      now.Sub(e.StoredAt).Round(time.Second).String(),
@@ -132,21 +136,16 @@ func (s *Server) purge(w http.ResponseWriter, r *http.Request) {
 	n := 0
 	switch {
 	case req.All:
-		n = s.Cache.DeletePrefix("")
+		n = s.Proxy.PurgePrefix("")
 	case req.Prefix != "":
-		n = s.Cache.DeletePrefix(req.Prefix)
+		n = s.Proxy.PurgePrefix(req.Prefix)
 	case req.URL != "":
 		u, err := url.Parse(req.URL)
 		if err != nil || u.Host == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "url must be absolute"})
 			return
 		}
-		for _, scheme := range []string{"https", "http"} {
-			u.Scheme = scheme
-			if s.Cache.Delete(s.Proxy.KeyFor(u)) {
-				n++
-			}
-		}
+		n = s.Proxy.PurgeURL(u)
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "give url, prefix or all"})
 		return

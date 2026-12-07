@@ -1,0 +1,24 @@
+{
+  "sites": [
+    {
+      "name": "example",
+      "hosts": ["example.com", "www.example.com"]
+    },
+    {
+      "name": "shop",
+      "hosts": ["shop.example.org", "*.shop.example.org"],
+      "origin": "http://10.0.0.2:7080",
+      "memory_mb": 128,
+      "cache": { "default_ttl": "5m" },
+      "firewall": { "cloudflare_only": true, "rate_limit_rps": 60 }
+    },
+    {
+      "name": "news",
+      "hosts": ["news.example.net"],
+      "cache": {
+        "aggressive": true,
+        "bypass_paths": ["/wp-admin", "/wp-login.php", "/members"]
+      }
+    }
+  ]
+}

@@ -68,7 +68,35 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go fw.Run(ctx, func(msg string, args ...any) { log.Info(msg, args...) })
+	go px.Run(ctx)
 	go wm.Run(ctx)
+
+	// Reload re-reads the config (and sites file) and swaps in the new sites
+	// and their rules, keeping cached pages. SIGHUP or POST /reload.
+	reload := func() error {
+		nc, err := config.Load(*cfgPath)
+		if err == nil {
+			err = px.Reload(nc)
+		}
+		if err != nil {
+			log.Error("reload failed; keeping the running config", "err", err)
+			return err
+		}
+		log.Info("config reloaded", "sites", len(nc.Sites))
+		return nil
+	}
+	hup := make(chan os.Signal, 1)
+	notifyReload(hup)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-hup:
+				reload()
+			}
+		}
+	}()
 
 	site := &http.Server{
 		Addr:              cfg.Listen,
@@ -82,8 +110,8 @@ func main() {
 	adm := &http.Server{
 		Addr: cfg.AdminListen,
 		Handler: (&admin.Server{
-			Token: cfg.AdminToken, Cache: store, Proxy: px, Firewall: fw, Assets: as,
-			Warmer: wm, Started: time.Now(), Ctx: ctx,
+			Token: cfg.AdminToken, Proxy: px, Assets: as,
+			Warmer: wm, Started: time.Now(), Ctx: ctx, Reload: reload,
 		}).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
@@ -94,7 +122,7 @@ func main() {
 	go func() { errc <- site.ListenAndServe() }()
 	go func() { errc <- adm.ListenAndServe() }()
 	log.Info("edgecache started", "listen", cfg.Listen, "admin", cfg.AdminListen, "origin", cfg.Origin,
-		"site", cfg.SiteHost, "cache", cfg.Cache.Enabled, "memory_mb", cfg.Cache.MaxMemoryMB,
+		"site", cfg.SiteHost, "sites", len(cfg.Sites), "cache", cfg.Cache.Enabled, "memory_mb", cfg.Cache.MaxMemoryMB,
 		"firewall_mode", cfg.Firewall.Mode, "cloudflare_only", cfg.Firewall.CloudflareOnly)
 
 	select {

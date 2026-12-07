@@ -26,6 +26,9 @@ it doesn't add to it.** Durations use Go syntax: `90s`, `5m`, `24h`.
 | `frame_options` | `EC_FRAME_OPTIONS` | *(empty)* | `SAMEORIGIN` or `DENY` adds `X-Frame-Options` when the app sent neither it nor CSP `frame-ancestors`. Leave empty if pages are embedded anywhere. |
 | `origin_timeout` | – | `30s` | Time allowed for the app's response headers and for buffering a cacheable body. Large streamed downloads have no limit. |
 | `max_body_mb` | – | `64` | Largest request body passed to the app (uploads). |
+| `sites` | – | *(none)* | Sites for [multi-site mode](multisite.md). Setting it (or `sites_file`) turns that mode on. |
+| `sites_file` | `EC_SITES_FILE` | *(none)* | A JSON file `{"sites": [...]}` with more sites, re-read on reload. |
+| `unknown_hosts` | `EC_UNKNOWN_HOSTS` | `pass` | Multi-site mode: `pass` sends hosts no site lists to `origin` uncached; `reject` answers `421`. |
 
 ## Cache (`cache`)
 
@@ -39,8 +42,10 @@ it doesn't add to it.** Durations use Go syntax: `90s`, `5m`, `24h`.
 | `negative_ttl` | – | `30s` | Upper limit for caching 404/410. |
 | `stale_while_revalidate` | – | `1h` | After expiry, keep serving the old copy instantly this long while refreshing in the background. |
 | `stale_if_error` | – | `24h` | If the app fails, keep serving the last good copy this long. |
-| `aggressive` | `EC_AGGRESSIVE` | `true` | Also cache pages marked `no-cache` / `max-age=0`. `private`, `no-store`, `Set-Cookie` and `Vary` are always respected. |
+| `aggressive` | `EC_AGGRESSIVE` | `true` (`false` in multi-site mode) | Also cache pages marked `no-cache` / `max-age=0`. `private`, `no-store`, `Set-Cookie` and `Vary` are always respected. |
 | `session_cookies` | `EC_SESSION_COOKIES` | `sess, sid, auth, token, jwt, login, wordpress_logged_in, wp-postpass, comment_author, woocommerce, cart, __host-, __secure-` | A request with a cookie whose name *contains* any of these bypasses the cache. |
+| `cookie_policy` | `EC_COOKIE_POLICY` | `session` (`any` in multi-site mode) | `any` = a request with any cookie bypasses the cache, except `allow_cookies`. The safe choice when you don't know the site's login cookie names. |
+| `allow_cookies` | `EC_ALLOW_COOKIES` | `_ga*, _gid, _gat*, _gcl_*, __utm*, _fbp, _fbc, _hj*, _clck, _clsk, _pk_*, _tt_*, _ttp, _pin_*, _uet*, cookieyes-consent, cookielawinfo*, cmplz_*, cookie_notice_accepted, borlabs-cookie, euconsent*, cookieconsent_status` | Analytics and consent cookies that `any` ignores. `x*` matches a prefix. Only list cookies that never change the page. |
 | `ignore_query_params` | – | `utm_*, fbclid, gclid, gbraid, wbraid, msclkid, dclid, mc_cid, mc_eid, _ga, _gl, yclid, igshid, ttclid, twclid` | Dropped from the cache key and from the app request. `x_*` matches a prefix. |
 | `bypass_paths` | `EC_BYPASS_PATHS` | `/admin, /studio, /api/, /login, /logout, /account, /wp-admin, /wp-login.php, /cart, /checkout, /my-account` | Path prefixes never cached (case-insensitive). |
 
@@ -65,7 +70,7 @@ it doesn't add to it.** Durations use Go syntax: `90s`, `5m`, `24h`.
 
 | JSON key | Env var | Default | Description |
 |---|---|---|---|
-| `enabled` | `EC_WARM` | `true` | Crawl the sitemaps 2 s after start and every `interval`. |
+| `enabled` | `EC_WARM` | `true` (`false` in multi-site mode) | Crawl the sitemaps 2 s after start and every `interval`. |
 | `sitemaps` | `EC_SITEMAPS` | `/sitemap.xml` | Paths on the app; sitemap indexes are followed two levels deep. |
 | `interval` | – | `30m` | Time between crawls (at least 1 minute). |
 | `concurrency` | – | `4` | Parallel fetches while warming and refreshing. |
