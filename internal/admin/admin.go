@@ -16,6 +16,7 @@ import (
 
 	"github.com/comfuzio/edgecache/internal/assets"
 	"github.com/comfuzio/edgecache/internal/cache"
+	"github.com/comfuzio/edgecache/internal/crowdsec"
 	"github.com/comfuzio/edgecache/internal/proxy"
 	"github.com/comfuzio/edgecache/internal/warmer"
 )
@@ -30,6 +31,8 @@ type Server struct {
 	Ctx     context.Context
 	// Reload re-reads the config and swaps in the new sites (POST /reload).
 	Reload func() error
+	// CrowdSec is the bouncer, or nil.
+	CrowdSec *crowdsec.Bouncer
 }
 
 func (s *Server) Handler() http.Handler {
@@ -91,6 +94,9 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	if s.Assets != nil {
 		out["assets"] = s.Assets.Stats()
 	}
+	if s.CrowdSec != nil {
+		out["crowdsec"] = s.CrowdSec.Stats()
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -123,34 +129,57 @@ func (s *Server) entries(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, list[:min(limit, len(list))])
 }
 
-// purge takes {"url": "https://site/page"}, {"prefix": "https://site/news/"}
-// or {"all": true}.
+// purge takes {"url": "https://site/page"}, {"prefix": "https://site/news/"},
+// {"all": true}, or lists: {"urls": [...], "prefixes": [...]} (one call for
+// everything a publish touched).
 func (s *Server) purge(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		URL    string `json:"url"`
-		Prefix string `json:"prefix"`
-		All    bool   `json:"all"`
+		URL      string   `json:"url"`
+		Prefix   string   `json:"prefix"`
+		All      bool     `json:"all"`
+		URLs     []string `json:"urls"`
+		Prefixes []string `json:"prefixes"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "body must be JSON: {url} | {prefix} | {all:true}"})
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "body must be JSON: {url} | {prefix} | {urls:[]} | {prefixes:[]} | {all:true}"})
 		return
 	}
-	n := 0
-	switch {
-	case req.All:
-		n = s.Proxy.PurgePrefix("")
-	case req.Prefix != "":
-		n = s.Proxy.PurgePrefix(req.Prefix)
-	case req.URL != "":
-		u, err := url.Parse(req.URL)
+	if req.All {
+		writeJSON(w, http.StatusOK, map[string]int{"purged": s.Proxy.PurgePrefix("")})
+		return
+	}
+	urls, prefixes := req.URLs, req.Prefixes
+	if req.URL != "" {
+		urls = append(urls, req.URL)
+	}
+	if req.Prefix != "" {
+		prefixes = append(prefixes, req.Prefix)
+	}
+	if len(urls) == 0 && len(prefixes) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "give url, urls, prefix, prefixes or all"})
+		return
+	}
+	var parsed []*url.URL
+	for _, raw := range urls {
+		u, err := url.Parse(raw)
 		if err != nil || u.Host == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "url must be absolute"})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "url must be absolute: " + raw})
 			return
 		}
-		n = s.Proxy.PurgeURL(u)
-	default:
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "give url, prefix or all"})
-		return
+		parsed = append(parsed, u)
+	}
+	for _, p := range prefixes {
+		if p == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "an empty prefix would purge everything; use {all:true}"})
+			return
+		}
+	}
+	n := 0
+	for _, u := range parsed {
+		n += s.Proxy.PurgeURL(u)
+	}
+	for _, p := range prefixes {
+		n += s.Proxy.PurgePrefix(p)
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"purged": n})
 }

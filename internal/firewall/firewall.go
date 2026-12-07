@@ -29,7 +29,12 @@ type Decision struct {
 
 var reasons = []string{
 	"bad_peer", "deny", "not_cloudflare", "not_allowed", "bad_host", "method",
-	"uri_too_long", "bad_path", "blocked_path", "bad_bot", "rate_limit",
+	"uri_too_long", "bad_path", "blocked_path", "bad_bot", "rate_limit", "crowdsec", "appsec",
+}
+
+// Blocklist is an outside source of banned IPs (CrowdSec).
+type Blocklist interface {
+	Blocked(ip netip.Addr) bool
 }
 
 type Firewall struct {
@@ -49,6 +54,10 @@ type Firewall struct {
 	logCount    atomic.Int64
 	// refreshAlways: some site sharing these ranges is Cloudflare-only.
 	refreshAlways atomic.Bool
+
+	// External, if set, is checked right after the deny list. Set it before
+	// serving; ShareRanges passes it on to site firewalls.
+	External Blocklist
 
 	// Logf receives "would block" lines in log mode.
 	Logf         func(msg string, args ...any)
@@ -103,7 +112,18 @@ func New(cfg config.FirewallConfig, allowedHosts []string) (*Firewall, error) {
 
 // ShareRanges makes f use g's Cloudflare IP list, so one daily refresh (by
 // g.Run) serves every site's firewall.
-func (f *Firewall) ShareRanges(g *Firewall) { f.cf = g.cf }
+// It also shares g's outside blocklist.
+func (f *Firewall) ShareRanges(g *Firewall) { f.cf, f.External = g.cf, g.External }
+
+// Block records a block decided outside Check (the AppSec WAF), honouring
+// log mode: the returned decision may still be Allowed.
+func (f *Firewall) Block(r *http.Request, d Decision, status int, reason string) Decision {
+	if _, ok := f.blocked[reason]; !ok {
+		reason = "deny"
+	}
+	f.passed.Add(-1) // Check already counted it as passed
+	return f.block(r, d, status, reason)
+}
 
 // Prune forgets idle rate-limit buckets. Run does this for the firewall it
 // runs; firewalls without their own Run need it called.
@@ -176,6 +196,9 @@ func (f *Firewall) Check(r *http.Request) Decision {
 
 	if contains(f.deny, d.ClientIP) || contains(f.deny, peer) {
 		return f.block(r, d, http.StatusForbidden, "deny")
+	}
+	if f.External != nil && f.External.Blocked(d.ClientIP) {
+		return f.block(r, d, http.StatusForbidden, "crowdsec")
 	}
 	if f.cfg.CloudflareOnly && !cfPeer {
 		return f.block(r, d, http.StatusForbidden, "not_cloudflare")

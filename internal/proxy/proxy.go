@@ -23,6 +23,7 @@ import (
 	"github.com/comfuzio/edgecache/internal/assets"
 	"github.com/comfuzio/edgecache/internal/cache"
 	"github.com/comfuzio/edgecache/internal/config"
+	"github.com/comfuzio/edgecache/internal/crowdsec"
 	"github.com/comfuzio/edgecache/internal/firewall"
 	"github.com/comfuzio/edgecache/internal/flight"
 )
@@ -64,6 +65,13 @@ type Proxy struct {
 	Stats     Stats
 
 	maxBody int64
+	static  []*staticDir
+
+	// CrowdSec, if set before serving, is asked about requests (AppSec).
+	CrowdSec *crowdsec.Bouncer
+	// Logf receives operational warnings.
+	Logf         func(msg string, args ...any)
+	appsecLogged atomic.Int64
 }
 
 func (p *Proxy) count(s *site, c func(*Stats) *atomic.Int64) {
@@ -103,6 +111,9 @@ func New(cfg *config.Config, c *cache.Cache, fw *firewall.Firewall, as *assets.A
 		return nil, err
 	}
 	p.sites.Store(t)
+	if p.static, err = newStaticDirs(cfg.StaticDirs); err != nil {
+		return nil, err
+	}
 	p.transport = &http.Transport{
 		Proxy:                 nil,
 		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -154,14 +165,33 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := context.WithValue(r.Context(), decisionKey{}, d)
 	r = r.WithContext(context.WithValue(ctx, siteKey{}, s))
+	if p.serveLocal(w, r) {
+		return
+	}
 	if !s.cfg.Enabled || s.bypassReason(r) != "" {
+		if p.appsecBlocks(w, r, s, d) {
+			return
+		}
 		p.count(s, cBypass)
 		p.pass(w, r)
 		return
 	}
+	variant, ok := s.variantOf(r)
+	if !ok {
+		// A vary cookie with an odd value: don't let it mint cache entries.
+		if p.appsecBlocks(w, r, s, d) {
+			return
+		}
+		p.count(s, cBypass)
+		p.pass(w, r)
+		return
+	}
+	if p.appsecAll() && p.appsecBlocks(w, r, s, d) {
+		return
+	}
 
-	pq := normalizePath(r.URL, s.ignoreParams)
-	key := d.Proto + "://" + host + pq
+	ref := pageRef{scheme: d.Proto, host: host, pq: normalizePath(r.URL, s.ignoreParams), variant: variant}
+	key := ref.key()
 	now := time.Now()
 
 	stale := s.store.Get(key)
@@ -175,7 +205,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case now.Before(stale.StaleUntil):
 			stale.Hit()
 			p.count(s, cStale)
-			p.revalidate(s, d.Proto, host, pq)
+			p.revalidate(s, ref)
 			cache.Write(w, r, stale, "STALE")
 			return
 		case now.Before(stale.ErrorUntil) && p.inBackoff(key, now):
@@ -186,8 +216,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// The request is going to the origin: let the WAF see it first (unless
+	// it already did).
+	if !p.appsecAll() && p.appsecBlocks(w, r, s, d) {
+		return
+	}
 	f, err, leader := p.flights.Do(key, func() (*fetched, error) {
-		f, err := p.fetch(s, d.Proto, host, pq, r.Header, d.ClientIP.String())
+		f, err := p.fetch(s, ref, r.Header, d.ClientIP.String())
 		p.noteResult(key, f, err)
 		return f, err
 	})
@@ -226,7 +261,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // fetch asks the origin for a page as an anonymous visitor and stores the
 // answer when it may be shared.
-func (p *Proxy) fetch(s *site, scheme, host, pq string, client http.Header, clientIP string) (*fetched, error) {
+func (p *Proxy) fetch(s *site, ref pageRef, client http.Header, clientIP string) (*fetched, error) {
+	scheme, host, pq := ref.scheme, ref.host, ref.pq
 	// The timeout covers headers and buffered bodies; a large file that is
 	// streamed on gets no deadline (the timer is stopped), so slow downloads
 	// are not cut off.
@@ -256,6 +292,11 @@ func (p *Proxy) fetch(s *site, scheme, host, pq string, client http.Header, clie
 		req.Header.Set("X-Real-IP", clientIP)
 	}
 	req.Header.Set("X-EdgeCache", "fetch")
+	if ref.variant != "" {
+		// Only the vary cookies, so the origin renders that version and
+		// nothing personal.
+		req.Header.Set("Cookie", ref.variant)
+	}
 
 	resp, err := p.client.Do(req)
 	if err != nil {
@@ -263,7 +304,9 @@ func (p *Proxy) fetch(s *site, scheme, host, pq string, client http.Header, clie
 		return nil, err
 	}
 	cacheable, ttl := responsePolicy(&s.cfg, resp, pq)
-	if resp.ContentLength > s.maxObject {
+	if resp.ContentLength > s.maxObject || isEventStream(resp.Header) {
+		// Too big for RAM, or a stream (Server-Sent Events) that must reach
+		// the visitor as it is produced: hand it on, never buffer it.
 		timer.Stop()
 		resp.Body = cancelOnClose{resp.Body, cancel}
 		return &fetched{stream: resp}, nil
@@ -283,8 +326,8 @@ func (p *Proxy) fetch(s *site, scheme, host, pq string, client http.Header, clie
 	resp.Body.Close()
 	cancel()
 
-	e := p.buildEntry(s, scheme, host, pq, resp, body, cacheable, ttl)
-	key := scheme + "://" + host + pq
+	e := p.buildEntry(s, ref, resp, body, cacheable, ttl)
+	key := ref.key()
 	if cacheable {
 		s.store.Set(e)
 	} else if resp.StatusCode < 500 {
@@ -298,7 +341,7 @@ var hopHeaders = []string{
 	"Te", "Trailer", "Transfer-Encoding", "Upgrade", "Content-Length", "Date", "Age",
 }
 
-func (p *Proxy) buildEntry(s *site, scheme, host, pq string, resp *http.Response, body []byte, cacheable bool, ttl time.Duration) *cache.Entry {
+func (p *Proxy) buildEntry(s *site, ref pageRef, resp *http.Response, body []byte, cacheable bool, ttl time.Duration) *cache.Entry {
 	h := resp.Header.Clone()
 	for _, f := range h.Values("Connection") {
 		for _, name := range strings.Split(f, ",") {
@@ -311,7 +354,7 @@ func (p *Proxy) buildEntry(s *site, scheme, host, pq string, resp *http.Response
 	p.addSecurityHeaders(h)
 	now := time.Now()
 	e := &cache.Entry{
-		Key: scheme + "://" + host + pq, Scheme: scheme, Host: host, PathQuery: pq,
+		Key: ref.key(), Scheme: ref.scheme, Host: ref.host, PathQuery: ref.pq, Variant: ref.variant,
 		Status: resp.StatusCode, Header: h, Body: body, StoredAt: now,
 	}
 	if !cacheable {
@@ -338,7 +381,11 @@ func isHTML(ct string) bool {
 	return mt == "text/html" || mt == "application/xhtml+xml"
 }
 
+// addSecurityHeaders finishes every response's headers: instructions meant
+// for this cache (X-Accel-Expires, Surrogate-Control) are removed, and the
+// security headers added.
 func (p *Proxy) addSecurityHeaders(h http.Header) {
+	stripEdgeHeaders(h)
 	if !p.cfg.SecurityHeaders {
 		return
 	}
@@ -386,21 +433,21 @@ func (p *Proxy) sweepBackoff(now time.Time) {
 
 // revalidate refreshes a key in the background unless that is already
 // running or the origin failed for it moments ago.
-func (p *Proxy) revalidate(s *site, scheme, host, pq string) {
-	key := scheme + "://" + host + pq
+func (p *Proxy) revalidate(s *site, ref pageRef) {
+	key := ref.key()
 	if p.flights.InFlight(key) || p.inBackoff(key, time.Now()) {
 		return
 	}
-	go p.refresh(s, scheme, host, pq)
+	go p.refresh(s, ref)
 }
 
-func (p *Proxy) refresh(s *site, scheme, host, pq string) error {
-	key := scheme + "://" + host + pq
+func (p *Proxy) refresh(s *site, ref pageRef) error {
+	key := ref.key()
 	if p.inBackoff(key, time.Now()) {
 		return errBackoff
 	}
 	f, err, leader := p.flights.Do(key, func() (*fetched, error) {
-		f, err := p.fetch(s, scheme, host, pq, http.Header{}, "")
+		f, err := p.fetch(s, ref, http.Header{}, "")
 		p.noteResult(key, f, err)
 		return f, err
 	})
@@ -426,11 +473,11 @@ func (p *Proxy) Prefetch(scheme, host, pq string) error {
 	if err != nil {
 		return err
 	}
-	pq = normalizePath(u, s.ignoreParams)
-	if e := s.store.Get(scheme + "://" + host + pq); e != nil && time.Now().Before(e.FreshUntil) {
+	ref := pageRef{scheme: scheme, host: hostOnly(host), pq: normalizePath(u, s.ignoreParams)}
+	if e := s.store.Get(ref.key()); e != nil && time.Now().Before(e.FreshUntil) {
 		return nil
 	}
-	return p.refresh(s, scheme, host, pq)
+	return p.refresh(s, ref)
 }
 
 // RefreshAhead re-fetches pages that were read since they were stored and
@@ -466,7 +513,7 @@ func (p *Proxy) RefreshAhead(ctx context.Context, workers int) int {
 		wg.Add(1)
 		go func() {
 			defer func() { <-sem; wg.Done() }()
-			p.refresh(j.s, j.e.Scheme, j.e.Host, j.e.PathQuery)
+			p.refresh(j.s, pageRef{scheme: j.e.Scheme, host: j.e.Host, pq: j.e.PathQuery, variant: j.e.Variant})
 		}()
 	}
 	wg.Wait()
@@ -503,6 +550,7 @@ func (p *Proxy) OriginGet(ctx context.Context, host, pq string, limit int64) ([]
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; EdgeCache-Warmer/0.1)")
 	req.Header.Set("X-Forwarded-Proto", p.cfg.SiteScheme)
+	req.Header.Set("X-Forwarded-Host", hostOnly(host))
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return nil, err
@@ -574,12 +622,16 @@ func (p *Proxy) streamLarge(w http.ResponseWriter, r *http.Request, f *fetched) 
 	}
 	h.Set("X-Cache", "BYPASS")
 	p.addSecurityHeaders(h)
+	var out io.Writer = w
+	if isEventStream(f.stream.Header) {
+		out = flushWriter{w, http.NewResponseController(w)}
+	}
 	w.WriteHeader(f.stream.StatusCode)
 	if r.Method == http.MethodHead {
 		return
 	}
-	w.Write(f.prefix)
-	io.Copy(w, f.stream.Body)
+	out.Write(f.prefix)
+	io.Copy(out, f.stream.Body)
 }
 
 type cancelOnClose struct {

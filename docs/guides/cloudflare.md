@@ -25,7 +25,7 @@ services:
     networks: [web]
 
   edgecache:
-    image: ghcr.io/comfuzio/edgecache:0.3
+    image: ghcr.io/comfuzio/edgecache:0.4
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]

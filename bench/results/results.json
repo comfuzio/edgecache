@@ -3,148 +3,222 @@
     "scenario": "Pages (Zipf over 500)",
     "target": "direct",
     "concurrency": 10,
-    "requests": 3654,
+    "requests": 3871,
     "errors": 0,
-    "rps": 242.9528742712032,
-    "p50_ms": 39.702,
-    "p90_ms": 53.92,
-    "p99_ms": 64.11,
-    "max_ms": 73.796,
+    "rps": 257.58755832455154,
+    "p50_ms": 37.077,
+    "p90_ms": 49.114,
+    "p99_ms": 58.606,
+    "max_ms": 67.758,
     "avg_bytes": 49707,
-    "origin_requests": 3654
+    "origin_requests": 3871
   },
   {
     "scenario": "Pages (Zipf over 500)",
     "target": "edgecache",
     "concurrency": 10,
-    "requests": 324579,
+    "requests": 422490,
     "errors": 0,
-    "rps": 21637.38112737381,
-    "p50_ms": 0.352,
-    "p90_ms": 0.83,
-    "p99_ms": 1.978,
-    "max_ms": 37.576,
-    "avg_bytes": 16941,
+    "rps": 28164.354634646996,
+    "p50_ms": 0.277,
+    "p90_ms": 0.622,
+    "p99_ms": 1.431,
+    "max_ms": 44.629,
+    "avg_bytes": 16940,
     "x_cache": {
-      "HIT": 320853,
-      "STALE": 3726
+      "HIT": 417526,
+      "STALE": 4964
     },
     "origin_requests": 1000
   },
   {
     "scenario": "Pages (Zipf over 500)",
+    "target": "nginx",
+    "concurrency": 10,
+    "requests": 54159,
+    "errors": 0,
+    "rps": 3605.728936885868,
+    "p50_ms": 1.708,
+    "p90_ms": 3.617,
+    "p99_ms": 33.382,
+    "max_ms": 71.256,
+    "avg_bytes": 17826,
+    "x_cache": {
+      "HIT": 53111,
+      "STALE": 972,
+      "UPDATING": 76
+    },
+    "origin_requests": 1357
+  },
+  {
+    "scenario": "Pages (Zipf over 500)",
     "target": "direct",
     "concurrency": 50,
-    "requests": 4913,
+    "requests": 5112,
     "errors": 0,
-    "rps": 324.29793622974387,
-    "p50_ms": 152.089,
-    "p90_ms": 180.872,
-    "p99_ms": 204.636,
-    "max_ms": 257.53,
+    "rps": 337.7315055747249,
+    "p50_ms": 144.541,
+    "p90_ms": 177.248,
+    "p99_ms": 205.744,
+    "max_ms": 262.524,
     "avg_bytes": 49707,
-    "origin_requests": 5171
+    "origin_requests": 5227
   },
   {
     "scenario": "Pages (Zipf over 500)",
     "target": "edgecache",
     "concurrency": 50,
-    "requests": 318460,
+    "requests": 447521,
     "errors": 0,
-    "rps": 21226.103502991846,
-    "p50_ms": 1.883,
-    "p90_ms": 4.764,
-    "p99_ms": 9.282,
-    "max_ms": 27.926,
+    "rps": 29832.291910272703,
+    "p50_ms": 1.385,
+    "p90_ms": 3.316,
+    "p99_ms": 6.153,
+    "max_ms": 17.641,
     "avg_bytes": 16940,
     "x_cache": {
-      "HIT": 315578,
-      "STALE": 2882
+      "HIT": 440752,
+      "STALE": 6769
     },
-    "origin_requests": 1141
+    "origin_requests": 1130
+  },
+  {
+    "scenario": "Pages (Zipf over 500)",
+    "target": "nginx",
+    "concurrency": 50,
+    "requests": 61612,
+    "errors": 0,
+    "rps": 4104.306210790706,
+    "p50_ms": 11.517,
+    "p90_ms": 12.876,
+    "p99_ms": 52.35,
+    "max_ms": 186.675,
+    "avg_bytes": 17825,
+    "x_cache": {
+      "HIT": 60177,
+      "STALE": 985,
+      "UPDATING": 450
+    },
+    "origin_requests": 1485
   },
   {
     "scenario": "Pages (Zipf over 500)",
     "target": "direct",
     "concurrency": 200,
-    "requests": 5221,
+    "requests": 5397,
     "errors": 0,
-    "rps": 334.0509325977664,
-    "p50_ms": 589.576,
-    "p90_ms": 641.136,
-    "p99_ms": 681.637,
-    "max_ms": 736.099,
+    "rps": 347.60547655096053,
+    "p50_ms": 570.413,
+    "p90_ms": 620.332,
+    "p99_ms": 659.09,
+    "max_ms": 687.789,
     "avg_bytes": 49707,
-    "origin_requests": 5310
+    "origin_requests": 5397
   },
   {
     "scenario": "Pages (Zipf over 500)",
     "target": "edgecache",
     "concurrency": 200,
-    "requests": 381341,
+    "requests": 460195,
     "errors": 0,
-    "rps": 25410.669562055275,
-    "p50_ms": 7.002,
-    "p90_ms": 14.568,
-    "p99_ms": 23.624,
-    "max_ms": 55.171,
+    "rps": 30658.063764527888,
+    "p50_ms": 5.891,
+    "p90_ms": 11.825,
+    "p99_ms": 19.287,
+    "max_ms": 42.247,
     "avg_bytes": 16941,
     "x_cache": {
-      "HIT": 376604,
-      "STALE": 4737
+      "HIT": 453033,
+      "STALE": 7162
     },
-    "origin_requests": 987
+    "origin_requests": 1000
+  },
+  {
+    "scenario": "Pages (Zipf over 500)",
+    "target": "nginx",
+    "concurrency": 200,
+    "requests": 62764,
+    "errors": 0,
+    "rps": 4171.331221440033,
+    "p50_ms": 47.054,
+    "p90_ms": 51.388,
+    "p99_ms": 130.5,
+    "max_ms": 481.613,
+    "avg_bytes": 17826,
+    "x_cache": {
+      "HIT": 60651,
+      "STALE": 985,
+      "UPDATING": 1128
+    },
+    "origin_requests": 1416
   },
   {
     "scenario": "Static files",
     "target": "direct",
     "concurrency": 100,
-    "requests": 304056,
+    "requests": 362769,
     "errors": 0,
-    "rps": 20257.2398409219,
-    "p50_ms": 4.153,
-    "p90_ms": 10.1,
-    "p99_ms": 16.914,
-    "max_ms": 29.57,
-    "avg_bytes": 141291,
-    "origin_requests": 304371
+    "rps": 24177.514603655458,
+    "p50_ms": 3.607,
+    "p90_ms": 8.376,
+    "p99_ms": 12.138,
+    "max_ms": 30.254,
+    "avg_bytes": 141305,
+    "origin_requests": 362836
   },
   {
     "scenario": "Static files",
     "target": "edgecache",
     "concurrency": 100,
-    "requests": 362927,
+    "requests": 424504,
     "errors": 0,
-    "rps": 24187.77989026755,
-    "p50_ms": 3.54,
-    "p90_ms": 8.361,
-    "p99_ms": 12.983,
-    "max_ms": 35.084,
-    "avg_bytes": 88310,
+    "rps": 28294.12534565057,
+    "p50_ms": 3.075,
+    "p90_ms": 7.094,
+    "p99_ms": 10.571,
+    "max_ms": 24.522,
+    "avg_bytes": 88185,
     "x_cache": {
-      "HIT": 362837,
-      "MISS": 90
+      "HIT": 424386,
+      "MISS": 118
     },
-    "origin_requests": 205
+    "origin_requests": 22
+  },
+  {
+    "scenario": "Static files",
+    "target": "nginx",
+    "concurrency": 100,
+    "requests": 72167,
+    "errors": 0,
+    "rps": 4804.42802535237,
+    "p50_ms": 20.583,
+    "p90_ms": 25.838,
+    "p99_ms": 30.787,
+    "max_ms": 51.864,
+    "avg_bytes": 89609,
+    "x_cache": {
+      "HIT": 72167
+    },
+    "origin_requests": 0
   },
   {
     "scenario": "Cold cache, first 15s",
     "target": "edgecache",
     "concurrency": 200,
-    "requests": 361831,
+    "requests": 425730,
     "errors": 0,
-    "rps": 24111.16273248459,
-    "p50_ms": 6.975,
-    "p90_ms": 14.244,
-    "p99_ms": 22.268,
-    "max_ms": 454.339,
+    "rps": 28371.741525386944,
+    "p50_ms": 5.921,
+    "p90_ms": 11.839,
+    "p99_ms": 19.366,
+    "max_ms": 479.094,
     "avg_bytes": 16941,
     "x_cache": {
-      "HIT": 359030,
-      "MISS": 1252,
-      "STALE": 1549
+      "HIT": 422820,
+      "MISS": 1340,
+      "STALE": 1570
     },
-    "origin_requests": 1000
+    "origin_requests": 1337
   },
   {
     "scenario": "Thundering herd (1000 at once)",
@@ -152,11 +226,25 @@
     "concurrency": 1000,
     "requests": 1000,
     "errors": 0,
-    "rps": 3385.6031296406995,
-    "p50_ms": 62.585,
-    "p90_ms": 104.946,
-    "p99_ms": 110.094,
-    "max_ms": 111.959,
+    "rps": 8545.62729608721,
+    "p50_ms": 80.289,
+    "p90_ms": 106.331,
+    "p99_ms": 113.137,
+    "max_ms": 115.479,
+    "avg_bytes": 0,
+    "origin_requests": 1
+  },
+  {
+    "scenario": "Thundering herd (1000 at once)",
+    "target": "nginx",
+    "concurrency": 1000,
+    "requests": 1000,
+    "errors": 0,
+    "rps": 1751.0812475800385,
+    "p50_ms": 144.037,
+    "p90_ms": 545.129,
+    "p99_ms": 566.089,
+    "max_ms": 570.706,
     "avg_bytes": 0,
     "origin_requests": 1
   },
@@ -164,66 +252,118 @@
     "scenario": "Origin down (503) for 25s",
     "target": "direct",
     "concurrency": 50,
-    "requests": 1923524,
-    "errors": 1923524,
-    "rps": 76938.18523973697,
-    "p50_ms": 0.537,
-    "p90_ms": 1.227,
-    "p99_ms": 2.342,
-    "max_ms": 9.816,
+    "requests": 2200212,
+    "errors": 2200212,
+    "rps": 88007.88655578032,
+    "p50_ms": 0.475,
+    "p90_ms": 1.059,
+    "p99_ms": 1.948,
+    "max_ms": 9.081,
     "avg_bytes": 12,
-    "origin_requests": 1923526
+    "origin_requests": 2200215
   },
   {
     "scenario": "Origin down (503) for 25s",
     "target": "edgecache",
     "concurrency": 50,
-    "requests": 690891,
+    "requests": 825225,
     "errors": 0,
-    "rps": 27633.21812749438,
-    "p50_ms": 1.524,
-    "p90_ms": 3.601,
-    "p99_ms": 5.811,
-    "max_ms": 38.015,
+    "rps": 33007.116378928746,
+    "p50_ms": 1.289,
+    "p90_ms": 2.992,
+    "p99_ms": 4.659,
+    "max_ms": 16.886,
     "avg_bytes": 16941,
     "x_cache": {
-      "STALE": 690891
+      "STALE": 825225
     },
-    "origin_requests": 2500
+    "origin_requests": 2499
+  },
+  {
+    "scenario": "Origin down (503) for 25s",
+    "target": "nginx",
+    "concurrency": 50,
+    "requests": 48952,
+    "errors": 0,
+    "rps": 1954.8639059915147,
+    "p50_ms": 19.367,
+    "p90_ms": 57.512,
+    "p99_ms": 69.597,
+    "max_ms": 86.297,
+    "avg_bytes": 17826,
+    "x_cache": {
+      "STALE": 26384,
+      "UPDATING": 22568
+    },
+    "origin_requests": 27884
   },
   {
     "scenario": "Bust with random utm_source",
     "target": "edgecache",
     "concurrency": 50,
-    "requests": 275105,
+    "requests": 300613,
     "errors": 0,
-    "rps": 27504.15350734189,
-    "p50_ms": 1.496,
-    "p90_ms": 3.591,
-    "p99_ms": 6.615,
-    "max_ms": 27.202,
+    "rps": 30057.804448672105,
+    "p50_ms": 1.381,
+    "p90_ms": 3.29,
+    "p99_ms": 5.784,
+    "max_ms": 21.028,
     "avg_bytes": 16941,
     "x_cache": {
-      "HIT": 271100,
-      "STALE": 4005
+      "HIT": 158757,
+      "STALE": 141856
     },
     "origin_requests": 500
+  },
+  {
+    "scenario": "Bust with random utm_source",
+    "target": "nginx",
+    "concurrency": 50,
+    "requests": 3553,
+    "errors": 0,
+    "rps": 350.66595335388706,
+    "p50_ms": 138.859,
+    "p90_ms": 166.903,
+    "p99_ms": 197.698,
+    "max_ms": 246.381,
+    "avg_bytes": 17829,
+    "x_cache": {
+      "MISS": 3553
+    },
+    "origin_requests": 3579
   },
   {
     "scenario": "Bust with random ?x=",
     "target": "edgecache",
     "concurrency": 50,
-    "requests": 3410,
+    "requests": 3297,
     "errors": 0,
-    "rps": 335.3038889854205,
-    "p50_ms": 146.087,
-    "p90_ms": 175.228,
-    "p99_ms": 201.25,
-    "max_ms": 228.815,
+    "rps": 324.8386243833721,
+    "p50_ms": 150.872,
+    "p90_ms": 178.899,
+    "p99_ms": 203.339,
+    "max_ms": 233.294,
     "avg_bytes": 16935,
     "x_cache": {
-      "MISS": 3410
+      "MISS": 3297
     },
-    "origin_requests": 3514
+    "origin_requests": 3563
+  },
+  {
+    "scenario": "Bust with random ?x=",
+    "target": "nginx",
+    "concurrency": 50,
+    "requests": 3320,
+    "errors": 0,
+    "rps": 327.32308211073826,
+    "p50_ms": 150.719,
+    "p90_ms": 178.564,
+    "p99_ms": 197.801,
+    "max_ms": 224.825,
+    "avg_bytes": 17826,
+    "x_cache": {
+      "MISS": 3320
+    },
+    "origin_requests": 3525
   }
 ]

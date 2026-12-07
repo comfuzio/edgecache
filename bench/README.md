@@ -1,14 +1,14 @@
 # EdgeCache benchmarks
 
-The same traffic is sent straight to an origin and through EdgeCache. Everything
-runs in Docker on one machine, and origin and EdgeCache are pinned to the same
-number of CPU threads.
+The same traffic is sent straight to an origin, through EdgeCache, and through a
+tuned nginx `proxy_cache`. Everything runs in Docker on one machine, and origin,
+EdgeCache and nginx are each pinned to the same number of CPU threads.
 
 ```sh
 docker compose -f bench/docker-compose.yml up --build --abort-on-container-exit --exit-code-from bench
 ```
 
-It takes about 4 minutes. The raw numbers land in `bench/results/results.md` and `results.json`.
+It takes about 7 minutes. The raw numbers land in `bench/results/results.md` and `results.json`.
 
 ## Setup
 
@@ -23,8 +23,13 @@ It takes about 4 minutes. The raw numbers land in `bench/results/results.md` and
 - **Traffic** follows a Zipf distribution over the 500 pages: a few popular pages get
   most of the visits, as on a real site. Requests send `Accept-Encoding: gzip`, like
   browsers do.
-- **Hardware:** Ryzen 7 9800X3D. Origin and EdgeCache get 2 threads each; the load
-  generator gets 8.
+- **nginx** (1.31, [config](nginx.conf)) is set up the way you would tune it for this
+  job: `proxy_cache` on tmpfs (RAM), `proxy_cache_lock`, `proxy_cache_background_update`,
+  `proxy_cache_use_stale updating error timeout http_5xx`, keep-alive to the origin,
+  the same 10 s page lifetime, gzip at level 1, 2 worker processes. Before the tests
+  it is warmed with every page, as EdgeCache's sitemap warmer warms EdgeCache.
+- **Hardware:** Ryzen 7 9800X3D. Origin, EdgeCache and nginx get 2 threads each; the
+  load generator gets 8.
 
 ## Results (2026-12-03, reference run)
 
@@ -44,6 +49,46 @@ It takes about 4 minutes. The raw numbers land in `bench/results/results.md` and
 | Origin load during that outage | — | 2,500 requests (1 check per page every 5 s) | doesn't hammer a sick origin |
 | Cache-busting with random `utm_source` | — | still 100% hits | tracking params ignored |
 | Cache-busting with random `?x=` | — | 335 req/s, every request a miss | **weakness**, see below |
+
+## Compared with a tuned nginx `proxy_cache` (2026-12-07)
+
+Two runs: nginx with gzip on (as most sites run it), and with gzip off to see where
+the difference comes from. Raw numbers: [gzip on](results/results.md),
+[gzip off](results/results-nginx-gzip-off.md).
+
+| Scenario | EdgeCache | nginx, gzip on | nginx, gzip off |
+|---|---|---|---|
+| Pages, 10 concurrent: req/s, p50 / p99 | 28,164, 0.28 / 1.4 ms | 3,606, 1.7 / 33 ms | 16,225, 0.39 / 1.2 ms |
+| Pages, 200 concurrent: req/s, p50 / p99 | 30,658, 5.9 / 19 ms | 4,171, 47 / 131 ms | 26,989, 7.0 / 11 ms |
+| Bytes per page | 16.9 KB | 17.8 KB | 49.7 KB |
+| Static files: req/s, p99 | 28,294, 10.6 ms | 4,804, 31 ms | 21,444, 6.5 ms |
+| 1,000 at once on one uncached page: origin requests, p99 | 1, 113 ms | 1, 566 ms | 1, 606 ms |
+| Origin down 25 s: errors, req/s | 0, 33,007 | 0, 1,955 | 0, 2,230 |
+| Origin requests during that outage | 2,499 | 27,884 | 29,729 |
+| Random `utm_source` on every request | all hits, 500 origin reqs | every request a miss | every request a miss |
+| Random `?x=` on every request | every request a miss | every request a miss | every request a miss |
+
+What it shows:
+
+- **Most of the throughput gap is compression.** nginx gzips every response again,
+  which on 2 threads caps it at about 4,000 pages/s. EdgeCache gzips once when it
+  stores a page. With gzip off nginx is close (27,000 vs 30,600 pages/s at 200
+  concurrent) and has a **better p99** (11 vs 19 ms), but sends 3× the bytes.
+  Pre-compressing in nginx needs the origin to gzip and a cache key per encoding;
+  EdgeCache does it by itself.
+- **Both coalesce a stampede into one origin request**, but nginx's lock makes the
+  waiters poll (`proxy_cache_lock` retries every 500 ms), so their p99 is ~0.6 s against
+  EdgeCache's 0.1 s.
+- **During an outage both keep the site up, but nginx keeps hitting the dead origin:**
+  every request for an expired page starts another background update (about 1,100 a
+  second here), and its throughput drops to about 2,000 req/s. EdgeCache backs off for
+  5 s per page (100 a second) and keeps serving at full speed.
+- **Tracking parameters:** EdgeCache drops `utm_*`, `fbclid` and others from the key;
+  stock nginx caches each variant separately, so links shared on social media miss.
+  Random other parameters (`?x=`) defeat both.
+- In the gzip-off run, nginx returned errors in the two cache-busting tests that
+  followed the outage test (5,448 and 3,196); they didn't appear in the gzip-on run, so
+  read those two rows as noisy.
 
 ## What this shows
 

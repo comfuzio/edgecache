@@ -32,7 +32,7 @@ type Warmer struct {
 	cfg     config.WarmConfig
 	p       *proxy.Proxy
 	scheme  string
-	host    string
+	hosts   []string // public host names to warm, each from its own sitemaps
 	log     *slog.Logger
 	running atomic.Bool
 	last    atomic.Pointer[RunInfo]
@@ -43,7 +43,11 @@ func New(cfg *config.Config, p *proxy.Proxy, log *slog.Logger) *Warmer {
 	if !cfg.Cache.Enabled {
 		wc.Enabled, wc.RefreshAhead = false, false // nothing to warm in pass-through mode
 	}
-	return &Warmer{cfg: wc, p: p, scheme: cfg.SiteScheme, host: cfg.SiteHost, log: log}
+	hosts := wc.Hosts
+	if len(hosts) == 0 {
+		hosts = []string{cfg.SiteHost}
+	}
+	return &Warmer{cfg: wc, p: p, scheme: cfg.SiteScheme, hosts: hosts, log: log}
 }
 
 func (w *Warmer) Last() *RunInfo { return w.last.Load() }
@@ -89,7 +93,9 @@ func (w *Warmer) warmLogged(ctx context.Context) {
 	}
 }
 
-// WarmNow crawls the sitemaps and puts every listed page in RAM.
+type job struct{ host, pq string }
+
+// WarmNow crawls every host's sitemaps and puts every listed page in RAM.
 func (w *Warmer) WarmNow(ctx context.Context) (*RunInfo, error) {
 	if !w.running.CompareAndSwap(false, true) {
 		return nil, ErrBusy
@@ -97,17 +103,22 @@ func (w *Warmer) WarmNow(ctx context.Context) (*RunInfo, error) {
 	defer w.running.Store(false)
 	info := &RunInfo{Started: time.Now()}
 
-	paths := w.collect(ctx)
-	info.URLs = len(paths)
+	var all []job
+	for _, h := range w.hosts {
+		for _, pq := range w.collect(ctx, h) {
+			all = append(all, job{h, pq})
+		}
+	}
+	info.URLs = len(all)
 	var warmed, failed atomic.Int64
-	jobs := make(chan string)
+	jobs := make(chan job)
 	var wg sync.WaitGroup
 	for range w.cfg.Concurrency {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for pq := range jobs {
-				if err := w.p.Prefetch(w.scheme, w.host, pq); err != nil {
+			for j := range jobs {
+				if err := w.p.Prefetch(w.scheme, j.host, j.pq); err != nil {
 					failed.Add(1)
 				} else {
 					warmed.Add(1)
@@ -115,9 +126,9 @@ func (w *Warmer) WarmNow(ctx context.Context) (*RunInfo, error) {
 			}
 		}()
 	}
-	for _, pq := range paths {
+	for _, j := range all {
 		select {
-		case jobs <- pq:
+		case jobs <- j:
 		case <-ctx.Done():
 		}
 		if ctx.Err() != nil {
@@ -142,8 +153,10 @@ type sitemapDoc struct {
 }
 
 // collect reads the sitemaps (following sitemap indexes two levels deep) and
-// returns same-site paths, home page first.
-func (w *Warmer) collect(ctx context.Context) []string {
+// returns paths on host, home page first. The sitemaps are asked for with
+// host as the Host header, so a site that answers several domains lists each
+// domain's own pages.
+func (w *Warmer) collect(ctx context.Context, host string) []string {
 	seen := map[string]bool{"/": true}
 	out := []string{"/"}
 	visited := map[string]bool{}
@@ -153,24 +166,24 @@ func (w *Warmer) collect(ctx context.Context) []string {
 			return
 		}
 		visited[pq] = true
-		body, err := w.p.OriginGet(ctx, w.host, pq, 50<<20)
+		body, err := w.p.OriginGet(ctx, host, pq, 50<<20)
 		if err != nil {
-			w.log.Warn("sitemap fetch failed", "path", pq, "err", err)
+			w.log.Warn("sitemap fetch failed", "host", host, "path", pq, "err", err)
 			return
 		}
 		var doc sitemapDoc
 		if err := xml.Unmarshal(body, &doc); err != nil {
-			w.log.Warn("sitemap parse failed", "path", pq, "err", err)
+			w.log.Warn("sitemap parse failed", "host", host, "path", pq, "err", err)
 			return
 		}
 		for _, u := range doc.URLs {
-			if p, ok := w.localPath(u.Loc); ok && !seen[p] && len(out) < w.cfg.MaxURLs {
+			if p, ok := localPath(u.Loc, host); ok && !seen[p] && len(out) < w.cfg.MaxURLs {
 				seen[p] = true
 				out = append(out, p)
 			}
 		}
 		for _, s := range doc.Sitemaps {
-			if p, ok := w.localPath(s.Loc); ok {
+			if p, ok := localPath(s.Loc, host); ok {
 				walk(p, depth+1)
 			}
 		}
@@ -181,14 +194,16 @@ func (w *Warmer) collect(ctx context.Context) []string {
 	return out
 }
 
-func (w *Warmer) localPath(loc string) (string, bool) {
+// localPath turns a sitemap <loc> into a path on host; URLs of other hosts
+// (bar the www. twin) are skipped.
+func localPath(loc, host string) (string, bool) {
 	u, err := url.Parse(strings.TrimSpace(loc))
 	if err != nil {
 		return "", false
 	}
 	if u.Host != "" {
 		h := strings.ToLower(u.Hostname())
-		if h != w.host && h != "www."+w.host && "www."+h != w.host {
+		if h != host && h != "www."+host && "www."+h != host {
 			return "", false
 		}
 	}

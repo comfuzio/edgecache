@@ -8,15 +8,16 @@ requests never reach the app or the cache.
 | # | Check | Answer | `blocked` reason |
 |---|---|---|---|
 | 1 | Client or peer IP in `deny` | 403 | `deny` |
-| 2 | `cloudflare_only` and the peer isn't a Cloudflare IP | 403 | `not_cloudflare` |
-| 3 | `allow` is set and the client isn't in it | 403 | `not_allowed` |
-| 4 | `allowed_hosts` is set and `Host` isn't in it | 421 | `bad_host` |
-| 5 | Method not in `allow_methods` | 405 | `method` |
-| 6 | Request URI longer than `max_url_length` | 414 | `uri_too_long` |
-| 7 | Path has `..`, a NUL byte, or doesn't start with `/` | 400 | `bad_path` |
-| 8 | Dotfile segment (except `/.well-known/`), or a `block_paths` prefix | 404 | `blocked_path` |
-| 9 | User agent contains a `block_user_agents` entry | 403 | `bad_bot` |
-| 10 | Rate limit exceeded | 429 | `rate_limit` |
+| 2 | Client banned by CrowdSec ([`crowdsec`](configuration.md#crowdsec-crowdsec)) | 403 | `crowdsec` |
+| 3 | `cloudflare_only` and the peer isn't a Cloudflare IP | 403 | `not_cloudflare` |
+| 4 | `allow` is set and the client isn't in it | 403 | `not_allowed` |
+| 5 | `allowed_hosts` is set and `Host` isn't in it | 421 | `bad_host` |
+| 6 | Method not in `allow_methods` | 405 | `method` |
+| 7 | Request URI longer than `max_url_length` | 414 | `uri_too_long` |
+| 8 | Path has `..`, a NUL byte, or doesn't start with `/` | 400 | `bad_path` |
+| 9 | Dotfile segment (except `/.well-known/`), or a `block_paths` prefix | 404 | `blocked_path` |
+| 10 | User agent contains a `block_user_agents` entry | 403 | `bad_bot` |
+| 11 | Rate limit exceeded | 429 | `rate_limit` |
 
 Blocked paths answer `404`, not `403`, so scanners can't tell the file exists.
 
@@ -65,6 +66,8 @@ ignored, so a network problem can never lock everyone out. `/stats` →
 
 ## What it is not
 
-It isn't a WAF: there's no SQL-injection or XSS payload inspection. It's a fast front
-door that cuts out the bulk of junk traffic. Put Cloudflare's WAF (or CrowdSec) in
-front for payload rules.
+On its own it isn't a WAF: there's no SQL-injection or XSS payload inspection. It's a
+fast front door that cuts out the bulk of junk traffic. For payload rules, use
+Cloudflare's WAF or connect CrowdSec's AppSec component
+([`crowdsec.appsec_url`](configuration.md#crowdsec-crowdsec)): its blocks count as
+`appsec`.

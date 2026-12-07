@@ -22,6 +22,7 @@ import (
 var (
 	direct = flag.String("direct", "http://origin:8081", "origin base URL")
 	cached = flag.String("cached", "http://edgecache:8080", "EdgeCache base URL")
+	nginx  = flag.String("nginx", "http://nginx:8090", "tuned nginx proxy_cache base URL (empty = skip)")
 	admin  = flag.String("admin", "http://edgecache:9090", "EdgeCache admin URL")
 	token  = flag.String("token", "bench", "EdgeCache admin token")
 	pages  = flag.Int("pages", 500, "pages the origin has")
@@ -54,6 +55,10 @@ func main() {
 	waitUp(*direct + "/__origin/stats")
 	waitUp(*admin + "/healthz")
 	waitWarm()
+	if *nginx != "" {
+		waitUp(*nginx + "/")
+		warmNginx()
+	}
 
 	var results []Result
 	add := func(r Result) {
@@ -61,9 +66,16 @@ func main() {
 			r.Scenario, r.Target, r.Concurrency, r.RPS, r.P50, r.P99, r.Errors, r.OriginReqs)
 		results = append(results, r)
 	}
+	// caches runs a scenario through EdgeCache and (if set) nginx.
+	caches := func(name string, conc int, fn pathFn, d time.Duration) {
+		add(run(name, "edgecache", *cached, conc, fn, d))
+		if *nginx != "" {
+			add(run(name, "nginx", *nginx, conc, fn, d))
+		}
+	}
 	both := func(name string, conc int, fn pathFn, d time.Duration) {
 		add(run(name, "direct", *direct, conc, fn, d))
-		add(run(name, "edgecache", *cached, conc, fn, d))
+		caches(name, conc, fn, d)
 	}
 
 	zipfPage := func(r *rand.Rand, z *rand.Zipf) string { return fmt.Sprintf("/news/%d", z.Uint64()+1) }
@@ -91,7 +103,11 @@ func main() {
 
 	// 4. Thundering herd: 1000 visitors ask for one uncached page at once.
 	purgeAll()
-	add(herd(1000))
+	add(herd(1000, "edgecache", *cached, fmt.Sprintf("/news/%d", *pages)))
+	if *nginx != "" {
+		// nginx can't be purged; a query string it has never seen is a fresh key.
+		add(herd(1000, "nginx", *nginx, fmt.Sprintf("/news/%d?herd=%d", *pages, time.Now().UnixNano())))
+	}
 
 	// 5. Origin down for longer than the page TTL, so cached copies expire
 	// during the outage and must be served stale. Re-warm first: the herd
@@ -103,12 +119,12 @@ func main() {
 	setDown(false)
 
 	// 6. Cache-busting attempts.
-	add(run("Bust with random utm_source", "edgecache", *cached, 50, func(r *rand.Rand, z *rand.Zipf) string {
+	caches("Bust with random utm_source", 50, func(r *rand.Rand, z *rand.Zipf) string {
 		return fmt.Sprintf("/news/%d?utm_source=%d", z.Uint64()+1, r.Int63())
-	}, 10*time.Second))
-	add(run("Bust with random ?x=", "edgecache", *cached, 50, func(r *rand.Rand, z *rand.Zipf) string {
+	}, 10*time.Second)
+	caches("Bust with random ?x=", 50, func(r *rand.Rand, z *rand.Zipf) string {
 		return fmt.Sprintf("/news/%d?x=%d", z.Uint64()+1, r.Int63())
-	}, 10*time.Second))
+	}, 10*time.Second)
 
 	write(results)
 }
@@ -193,9 +209,8 @@ func run(scenario, target, base string, conc int, next pathFn, d time.Duration) 
 }
 
 // herd fires n requests for the same uncached page at the same instant.
-func herd(n int) Result {
+func herd(n int, target, base, path string) Result {
 	resetOrigin()
-	path := fmt.Sprintf("/news/%d", *pages) // least popular page, purged above
 	client := &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: n, MaxConnsPerHost: n}}
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -208,7 +223,9 @@ func herd(n int) Result {
 			defer wg.Done()
 			<-gate
 			t0 := time.Now()
-			resp, err := client.Get(*cached + path)
+			req, _ := http.NewRequest(http.MethodGet, base+path, nil)
+			req.Header.Set("Accept-Encoding", "gzip")
+			resp, err := client.Do(req)
 			d := time.Since(t0)
 			mu.Lock()
 			defer mu.Unlock()
@@ -229,7 +246,7 @@ func herd(n int) Result {
 	wg.Wait()
 	sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
 	return Result{
-		Scenario: fmt.Sprintf("Thundering herd (%d at once)", n), Target: "edgecache", Concurrency: n,
+		Scenario: fmt.Sprintf("Thundering herd (%d at once)", n), Target: target, Concurrency: n,
 		Requests: int64(n), Errors: errs, RPS: float64(n) / time.Since(start).Seconds(),
 		P50: ms(lat[n/2]), P90: ms(lat[n*9/10]), P99: ms(lat[n*99/100]), Max: ms(lat[n-1]),
 		OriginReqs: originRequests(),
@@ -279,6 +296,33 @@ func waitWarm() {
 		time.Sleep(500 * time.Millisecond)
 	}
 	log.Fatal("warm-up never finished")
+}
+
+// warmNginx requests every page and static file once, as EdgeCache's sitemap
+// warmer does for it, so both caches start full.
+func warmNginx() {
+	log.Printf("warming nginx with %d pages...", *pages)
+	paths := []string{"/", "/static/app.css", "/static/app.js"}
+	for i := range 20 {
+		paths = append(paths, fmt.Sprintf("/img/%d.jpg", i))
+	}
+	for i := 1; i <= *pages; i++ {
+		paths = append(paths, fmt.Sprintf("/news/%d", i))
+	}
+	sem := make(chan struct{}, 16)
+	var wg sync.WaitGroup
+	for _, p := range paths {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			if resp, err := http.Get(*nginx + p); err == nil {
+				io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func purgeAll() { adminReq("POST", "/purge", map[string]bool{"all": true}) }

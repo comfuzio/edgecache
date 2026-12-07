@@ -20,7 +20,9 @@ when any of these is true:
 - it has an `Authorization` header, a `Range` header (video seeking, resumable
   downloads) or an `Upgrade` header (WebSockets);
 - the path starts with one of `bypass_paths`;
-- it carries a cookie whose name contains one of `session_cookies`;
+- it carries a cookie whose name contains one of `session_cookies` (cookies in
+  `vary_cookies` don't count: they pick a version of the page instead);
+- it asks for `text/event-stream` (Server-Sent Events);
 - the cache is switched off (`EC_CACHE=false`).
 
 Visitor `Cache-Control` and `Pragma` headers are **ignored**. Otherwise anyone could
@@ -33,7 +35,9 @@ when the app sends any of:
 
 - `Set-Cookie`;
 - `Cache-Control: private` or `no-store`;
-- `Vary` on anything other than `Accept-Encoding`;
+- `Vary` on anything other than `Accept-Encoding` (and `Cookie`, when `vary_cookies`
+  is set);
+- `X-Accel-Expires: 0` or `Surrogate-Control: no-store`;
 - a status other than 200, 203, 204, 300, 301, 308, 404 or 410.
 
 These rules hold in every mode. They are what makes it safe to put EdgeCache in front of
@@ -41,12 +45,20 @@ a site you don't know well.
 
 ## How long things are kept
 
-1. `s-maxage`, otherwise `max-age`, from the app's `Cache-Control`.
-2. If the app says `no-cache` or `max-age=0`: in **aggressive** mode (default), use
-   `default_ttl`; otherwise don't cache.
+1. A lifetime meant only for shared caches, first one found: `Surrogate-Control:
+   max-age=N`, `X-Accel-Expires: N` (seconds, or `@unix-time`, as in nginx), then
+   `s-maxage` from `Cache-Control`. It wins over `max-age`, `no-cache` and
+   `must-revalidate`, which are left for browsers.
+2. Otherwise `max-age`. If the app says `no-cache` or `max-age=0`: in **aggressive**
+   mode (default), use `default_ttl`; otherwise don't cache.
 3. If the app says nothing: `static_ttl` for static files (by extension or content
    type), `default_ttl` for everything else.
 4. 404 and 410 are kept at most `negative_ttl`.
+
+So an app can send `Cache-Control: public, max-age=0, must-revalidate` with
+`X-Accel-Expires: 60`: browsers always revalidate, EdgeCache keeps the page 60 s.
+`X-Accel-Expires`, `Surrogate-Control` and the other `X-Accel-*` headers are removed
+before responses reach visitors.
 
 After expiry, the copy is served as `STALE` for `stale_while_revalidate` while one
 background request refreshes it. If the app fails, the last good copy is served as
@@ -57,12 +69,15 @@ background request refreshes it. If the app fails, the last good copy is served 
 
 `scheme://host/path?sorted-query`. Tracking parameters (`ignore_query_params`) are
 removed, and the rest are sorted, so `?b=2&a=1&utm_source=x` and `?a=1&b=2` share one
-entry. Cookies aren't part of the key: requests that carry session cookies bypass the
-cache instead.
+entry. The host is part of the key, so two domains served by one app keep separate
+copies. Cookies aren't part of the key, except those in `vary_cookies`: with
+`vary_cookies: ["lang"]` a visitor with `lang=en` gets `scheme://host/path#lang=en`.
+Requests that carry session cookies bypass the cache instead.
 
 ## How pages are fetched for the cache
 
-The app sees an **anonymous visitor**. No cookies are sent, only `Accept`,
+The app sees an **anonymous visitor**. No cookies are sent (apart from the
+`vary_cookies` of that version), only `Accept`,
 `Accept-Language` and `User-Agent` are forwarded, and EdgeCache sets
 `X-Forwarded-For`, `-Proto`, `-Host`, `X-Real-IP` and `X-EdgeCache: fetch` itself. So
 no visitor can make the cached copy depend on a header they control (cache poisoning),

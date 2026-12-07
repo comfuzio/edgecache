@@ -9,6 +9,7 @@ most like yours.
 | Joomla, Drupal, Laravel, PrestaShop or custom PHP | The same, without knowing every cookie name | [PHP sites and other CMSs](php-cms.md) |
 | A static site (Hugo, Jekyll, Astro, an SPA build) | Everything from RAM, purge on deploy | [Static sites](static-sites.md) |
 | A Next.js app | What works today and what's coming | [Next.js](../nextjs.md) |
+| A Node SSR app (Astro, Next.js, Express) on two domains, with logins, a language cookie, uploads and CrowdSec | Pages from RAM per domain and language, purge on publish | [Node SSR on two domains](node-ssr-two-domains.md) |
 | An app, API or admin panel that must not be cached | Only the firewall: Cloudflare lock, IP allowlists, rate limits | [Firewall only](firewall-only.md) |
 | Your site behind Cloudflare | The right Cloudflare settings and a locked origin | [Cloudflare](cloudflare.md) |
 | nginx, Caddy, Traefik, Nginx Proxy Manager or Apache in front | The proxy config to put EdgeCache behind it | [Reverse proxies](reverse-proxies.md) |
@@ -35,8 +36,8 @@ then follow [Live rollout](../rollout.md) when you put it in front of a real sit
 ## Image
 
 ```
-ghcr.io/comfuzio/edgecache:0.3      # newest 0.3.x
-ghcr.io/comfuzio/edgecache:0.3.0    # exact version
+ghcr.io/comfuzio/edgecache:0.4      # newest 0.4.x
+ghcr.io/comfuzio/edgecache:0.4.0    # exact version
 ghcr.io/comfuzio/edgecache:latest
 ```
 

@@ -50,11 +50,15 @@ Body: one of
 { "url": "https://example.com/news/42" }
 { "prefix": "https://example.com/news/" }
 { "all": true }
+{ "urls": ["https://example.gr/news/42", "https://example.eu/news/42"],
+  "prefixes": ["https://example.gr/tag/esports/"] }
 ```
 
 Answer: `{"purged": 3}`. `url` purges the `https` and `http` versions, normalized the
 same way as cache keys (tracking parameters dropped, query sorted). `prefix` is matched
-against raw keys (`scheme://host/path`).
+against raw keys (`scheme://host/path`). `urls` and `prefixes` purge several in one
+call; the answer is the total. A URL's purge also removes every `vary_cookies` version
+of it.
 
 Example: purge from a CMS hook after publishing.
 
@@ -62,6 +66,41 @@ Example: purge from a CMS hook after publishing.
 curl -fsS -X POST http://edgecache:9090/purge \
   -H "Authorization: Bearer $EC_ADMIN_TOKEN" \
   -d '{"url":"https://example.com/news/42"}'
+```
+
+### From a Node app (Astro, Next.js, Express)
+
+Call it after saving, for every page the change shows on. Keep it best-effort: a failed
+purge should not fail the publish, the page expires on its own anyway.
+
+```ts
+// purge.ts
+const EC_ADMIN = process.env.EC_ADMIN_URL ?? "http://edgecache:9090";
+const EC_TOKEN = process.env.EC_ADMIN_TOKEN ?? "";
+
+export async function purge(opts: { urls?: string[]; prefixes?: string[] }) {
+  if (!EC_TOKEN) return;
+  try {
+    const res = await fetch(`${EC_ADMIN}/purge`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${EC_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify(opts),
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) console.warn("edgecache purge:", res.status, await res.text());
+  } catch (err) {
+    console.warn("edgecache purge failed:", err);
+  }
+}
+
+// After an article is published or edited, on both domains:
+await purge({
+  urls: ["example.gr", "example.eu"].flatMap((h) => [
+    `https://${h}/`,
+    `https://${h}/news/${slug}`,
+  ]),
+  prefixes: ["https://example.gr/news?", "https://example.eu/news?"], // paginated lists
+});
 ```
 
 ## `POST /warm`

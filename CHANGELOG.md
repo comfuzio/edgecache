@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.0 (unreleased)
+
+- **Edge-only lifetimes:** `Surrogate-Control: max-age`, `X-Accel-Expires` (seconds or
+  `@unix`) and `s-maxage` set how long EdgeCache keeps a page, apart from the browser's
+  `Cache-Control`. `X-Accel-Expires: 0` / `Surrogate-Control: no-store` forbid caching.
+  These headers are removed before responses reach visitors.
+- **`cache.vary_cookies`** (`EC_VARY_COOKIES`): cookies such as `lang` pick a cached
+  version of a page instead of bypassing the cache; `Vary: Cookie` is then allowed.
+- **Per-host warm-up:** `warm.hosts` (`EC_WARM_HOSTS`) warms several domains of one app,
+  each from its own sitemap.
+- **Batch purge:** `POST /purge` takes `urls` and `prefixes` lists; a URL purge removes
+  every cookie version. Node/TypeScript client snippet in the admin API docs.
+- **CrowdSec:** bouncer for Local API ban decisions (stream mode, IPs and ranges) and an
+  optional AppSec WAF check; both fail open. `/stats` → `crowdsec`.
+- **`static_dirs`** (`EC_STATIC_DIRS`): serve `/uploads/` and similar from read-only local
+  folders with long immutable caching.
+- **Server-Sent Events** are never buffered or cached (`Accept: text/event-stream`
+  bypasses; event-stream responses are flushed as they arrive).
+- **`bad_url_status`** (default `404`): requests with a broken `%`-escape no longer get
+  Go's `400`.
+- New guide: [Node SSR site on two domains](docs/guides/node-ssr-two-domains.md).
+- Benchmark now also runs a tuned nginx `proxy_cache` on the same traffic.
+
 ## 0.3.0 (2026-12-07)
 
 - **Multi-site mode** for hosting servers ([docs](docs/multisite.md)): `sites` and
