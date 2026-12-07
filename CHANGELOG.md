@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 (unreleased)
+## 0.4.0 (2026-12-07)
 
 - **Edge-only lifetimes:** `Surrogate-Control: max-age`, `X-Accel-Expires` (seconds or
   `@unix`) and `s-maxage` set how long EdgeCache keeps a page, apart from the browser's
