@@ -30,6 +30,7 @@ type site struct {
 	anyCookie      bool
 	ignoreParams   []string
 	bypassPaths    []string
+	varyCookies    []string
 	maxObject      int64
 }
 
@@ -96,6 +97,11 @@ func (p *Proxy) newSite(name string, hosts []string, origin string, memoryMB int
 	}
 	for _, v := range cc.BypassPaths {
 		s.bypassPaths = append(s.bypassPaths, strings.ToLower(v))
+	}
+	for _, v := range cc.VaryCookies {
+		if v = strings.TrimSpace(v); v != "" {
+			s.varyCookies = append(s.varyCookies, v)
+		}
 	}
 	return s, nil
 }
@@ -243,15 +249,24 @@ func (p *Proxy) PurgePrefix(prefix string) int {
 	return n
 }
 
-// PurgeURL removes one page (http and https copies).
+// PurgeURL removes one page: its http and https copies and every version
+// kept for vary cookies.
 func (p *Proxy) PurgeURL(u *url.URL) int {
 	n := 0
-	store := p.storeFor(hostOnly(u.Host))
+	s := p.sites.Load().lookup(hostOnly(u.Host))
+	store := p.cache
+	if s != nil {
+		store = s.store
+	}
 	v := *u
 	for _, scheme := range []string{"https", "http"} {
 		v.Scheme = scheme
-		if store.Delete(p.KeyFor(&v)) {
+		key := p.KeyFor(&v)
+		if store.Delete(key) {
 			n++
+		}
+		if s != nil && len(s.varyCookies) > 0 {
+			n += store.DeletePrefix(key + "#")
 		}
 	}
 	return n

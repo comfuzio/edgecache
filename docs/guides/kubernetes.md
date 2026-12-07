@@ -27,7 +27,7 @@ spec:
       securityContext: { runAsNonRoot: true }
       containers:
         - name: edgecache
-          image: ghcr.io/comfuzio/edgecache:0.3.0
+          image: ghcr.io/comfuzio/edgecache:0.4.0
           ports:
             - { name: http, containerPort: 8080 }
             - { name: admin, containerPort: 9090 }

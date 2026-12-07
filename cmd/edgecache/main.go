@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -16,8 +17,10 @@ import (
 
 	"github.com/comfuzio/edgecache/internal/admin"
 	"github.com/comfuzio/edgecache/internal/assets"
+	"github.com/comfuzio/edgecache/internal/badurl"
 	"github.com/comfuzio/edgecache/internal/cache"
 	"github.com/comfuzio/edgecache/internal/config"
+	"github.com/comfuzio/edgecache/internal/crowdsec"
 	"github.com/comfuzio/edgecache/internal/firewall"
 	"github.com/comfuzio/edgecache/internal/proxy"
 	"github.com/comfuzio/edgecache/internal/warmer"
@@ -50,6 +53,14 @@ func main() {
 		os.Exit(1)
 	}
 	fw.Logf = func(msg string, args ...any) { log.Warn(msg, args...) }
+	var cs *crowdsec.Bouncer
+	if cfg.CrowdSec.LAPIURL != "" || cfg.CrowdSec.AppSecURL != "" {
+		cs = crowdsec.New(cfg.CrowdSec)
+		cs.Logf = func(msg string, args ...any) { log.Info(msg, args...) }
+		if cs.LAPIEnabled() {
+			fw.External = cs // before proxy.New, so every site's firewall shares it
+		}
+	}
 	var as *assets.Assets
 	if cfg.Assets.Enabled {
 		var generated bool
@@ -66,12 +77,15 @@ func main() {
 		log.Error("proxy", "err", err)
 		os.Exit(1)
 	}
+	px.CrowdSec = cs
+	px.Logf = func(msg string, args ...any) { log.Warn(msg, args...) }
 	wm := warmer.New(cfg, px, log)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go fw.Run(ctx, func(msg string, args ...any) { log.Info(msg, args...) })
 	go px.Run(ctx)
+	go cs.Run(ctx)
 	go wm.Run(ctx)
 
 	// Reload re-reads the config (and sites file) and swaps in the new sites
@@ -114,7 +128,7 @@ func main() {
 		Addr: cfg.AdminListen,
 		Handler: (&admin.Server{
 			Token: cfg.AdminToken, Version: version, Proxy: px, Assets: as,
-			Warmer: wm, Started: time.Now(), Ctx: ctx, Reload: reload,
+			Warmer: wm, Started: time.Now(), Ctx: ctx, Reload: reload, CrowdSec: cs,
 		}).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
@@ -122,11 +136,17 @@ func main() {
 	}
 
 	errc := make(chan error, 2)
-	go func() { errc <- site.ListenAndServe() }()
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		log.Error("listen", "err", err)
+		os.Exit(1)
+	}
+	go func() { errc <- site.Serve(badurl.Listen(ln, cfg.BadURLStatus)) }()
 	go func() { errc <- adm.ListenAndServe() }()
 	log.Info("edgecache started", "version", version, "listen", cfg.Listen, "admin", cfg.AdminListen, "origin", cfg.Origin,
 		"site", cfg.SiteHost, "sites", len(cfg.Sites), "cache", cfg.Cache.Enabled, "memory_mb", cfg.Cache.MaxMemoryMB,
-		"firewall_mode", cfg.Firewall.Mode, "cloudflare_only", cfg.Firewall.CloudflareOnly)
+		"firewall_mode", cfg.Firewall.Mode, "cloudflare_only", cfg.Firewall.CloudflareOnly,
+		"crowdsec", cs.LAPIEnabled(), "appsec", cs.AppSecEnabled(), "static_dirs", len(cfg.StaticDirs))
 
 	select {
 	case <-ctx.Done():

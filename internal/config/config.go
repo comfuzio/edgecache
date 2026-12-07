@@ -71,6 +71,44 @@ type Config struct {
 	// a host no site lists: "pass" (default) sends it to the origin uncached
 	// behind the server-wide firewall; "reject" answers 421.
 	UnknownHosts string `json:"unknown_hosts"`
+
+	// StaticDirs serves URL prefixes straight from local folders (uploads),
+	// read-only, with long browser caching. The origin never sees them.
+	StaticDirs []StaticDir `json:"static_dirs"`
+	// CrowdSec blocks IPs CrowdSec banned and, optionally, asks its AppSec
+	// WAF about requests.
+	CrowdSec CrowdSecConfig `json:"crowdsec"`
+	// BadURLStatus answers requests whose path has a broken %-escape
+	// ("/%E0%A4%A"); Go's server would say 400. 0 keeps 400.
+	BadURLStatus int `json:"bad_url_status"`
+}
+
+// StaticDir maps a URL prefix to a folder.
+type StaticDir struct {
+	Prefix string `json:"prefix"` // "/uploads/"
+	Dir    string `json:"dir"`    // "/srv/uploads"
+	// MaxAge is the browser lifetime; Immutable adds "immutable" (for file
+	// names that change when the file does).
+	MaxAge    Duration `json:"max_age"`
+	Immutable bool     `json:"immutable"`
+	// Hosts limits the mapping to some hosts (empty = every host).
+	Hosts []string `json:"hosts"`
+}
+
+// CrowdSecConfig connects to a CrowdSec Local API as a bouncer.
+type CrowdSecConfig struct {
+	// LAPIURL turns the bouncer on, e.g. http://crowdsec:8080.
+	LAPIURL string `json:"lapi_url"`
+	// APIKey is the bouncer key (cscli bouncers add edgecache); AppSec uses it too.
+	APIKey   string   `json:"api_key"`
+	Interval Duration `json:"interval"`
+	// AppSecURL turns the WAF check on, e.g. http://crowdsec:7422/.
+	AppSecURL string `json:"appsec_url"`
+	// AppSecMode: "origin" (default) checks requests that go to the origin
+	// (misses, bypasses, POSTs); "all" checks cache hits too.
+	AppSecMode      string   `json:"appsec_mode"`
+	AppSecTimeout   Duration `json:"appsec_timeout"`
+	AppSecMaxBodyKB int      `json:"appsec_max_body_kb"`
 }
 
 // Site is one website in multi-site mode. Cache and Firewall hold only the
@@ -124,6 +162,11 @@ type CacheConfig struct {
 	CookiePolicy string `json:"cookie_policy"`
 	// AllowCookies are the cookies "any" ignores. "_ga*" matches a prefix.
 	AllowCookies []string `json:"allow_cookies"`
+	// VaryCookies are cookies whose value picks a different version of a
+	// page (language, currency, theme). Their values become part of the cache
+	// key and are the only cookies sent to the origin when fetching for the
+	// cache. They never bypass the cache.
+	VaryCookies []string `json:"vary_cookies"`
 	// IgnoreQueryParams are dropped from the cache key and the origin request
 	// (tracking parameters). "utm_*" matches a prefix.
 	IgnoreQueryParams []string `json:"ignore_query_params"`
@@ -163,6 +206,9 @@ type WarmConfig struct {
 	Interval    Duration `json:"interval"`
 	Concurrency int      `json:"concurrency"`
 	MaxURLs     int      `json:"max_urls"`
+	// Hosts warms several public host names of one origin (e-arena.gr and
+	// e-arena.eu), each from its own sitemaps. Empty = site_host only.
+	Hosts []string `json:"hosts"`
 	// RefreshAhead re-fetches popular pages shortly before they expire, so
 	// visitors almost never wait for the origin.
 	RefreshAhead bool `json:"refresh_ahead"`
@@ -260,6 +306,13 @@ func Defaults() *Config {
 			RewriteHTML:   true,
 			YouTubeFacade: false,
 		},
+		CrowdSec: CrowdSecConfig{
+			Interval:        Duration{10 * time.Second},
+			AppSecMode:      "origin",
+			AppSecTimeout:   Duration{time.Second},
+			AppSecMaxBodyKB: 64,
+		},
+		BadURLStatus: 404,
 	}
 }
 
@@ -391,6 +444,7 @@ func (c *Config) applyEnv() error {
 	list("EC_BYPASS_PATHS", &c.Cache.BypassPaths)
 	str("EC_COOKIE_POLICY", &c.Cache.CookiePolicy)
 	list("EC_ALLOW_COOKIES", &c.Cache.AllowCookies)
+	list("EC_VARY_COOKIES", &c.Cache.VaryCookies)
 	str("EC_SITES_FILE", &c.SitesFile)
 	str("EC_UNKNOWN_HOSTS", &c.UnknownHosts)
 
@@ -410,6 +464,27 @@ func (c *Config) applyEnv() error {
 
 	boolean("EC_WARM", &c.Warm.Enabled)
 	list("EC_SITEMAPS", &c.Warm.Sitemaps)
+	list("EC_WARM_HOSTS", &c.Warm.Hosts)
+
+	str("EC_CROWDSEC_LAPI_URL", &c.CrowdSec.LAPIURL)
+	str("EC_CROWDSEC_API_KEY", &c.CrowdSec.APIKey)
+	dur("EC_CROWDSEC_INTERVAL", &c.CrowdSec.Interval)
+	str("EC_CROWDSEC_APPSEC_URL", &c.CrowdSec.AppSecURL)
+	str("EC_CROWDSEC_APPSEC_MODE", &c.CrowdSec.AppSecMode)
+	dur("EC_CROWDSEC_APPSEC_TIMEOUT", &c.CrowdSec.AppSecTimeout)
+	if v, ok := os.LookupEnv("EC_STATIC_DIRS"); ok {
+		// "/uploads/=/srv/uploads,/media/=/srv/media"
+		c.StaticDirs = nil
+		for _, item := range splitList(v) {
+			prefix, dir, ok := strings.Cut(item, "=")
+			if !ok {
+				errs = append(errs, fmt.Errorf("EC_STATIC_DIRS: %q is not /prefix/=/dir", item))
+				continue
+			}
+			c.StaticDirs = append(c.StaticDirs, StaticDir{Prefix: strings.TrimSpace(prefix), Dir: strings.TrimSpace(dir), MaxAge: Duration{365 * 24 * time.Hour}, Immutable: true})
+		}
+	}
+	integer("EC_BAD_URL_STATUS", &c.BadURLStatus)
 
 	boolean("EC_ASSETS", &c.Assets.Enabled)
 	str("EC_ASSETS_SECRET", &c.Assets.Secret)
@@ -469,8 +544,82 @@ func (c *Config) Validate() error {
 	if c.Warm.Interval.Duration < time.Minute {
 		c.Warm.Interval.Duration = time.Minute
 	}
+	for i := range c.Warm.Hosts {
+		c.Warm.Hosts[i] = strings.ToLower(strings.TrimSpace(c.Warm.Hosts[i]))
+	}
+	if err := normalizeStaticDirs(c.StaticDirs); err != nil {
+		return err
+	}
+	if err := normalizeCrowdSec(&c.CrowdSec); err != nil {
+		return err
+	}
+	if c.BadURLStatus != 0 && (c.BadURLStatus < 400 || c.BadURLStatus > 499) {
+		return fmt.Errorf("bad_url_status must be a 4xx status or 0")
+	}
 	if _, err := c.ResolveSites(); err != nil {
 		return err
+	}
+	return nil
+}
+
+func normalizeStaticDirs(dirs []StaticDir) error {
+	for i := range dirs {
+		d := &dirs[i]
+		if !strings.HasPrefix(d.Prefix, "/") || len(d.Prefix) < 2 {
+			return fmt.Errorf("static_dirs[%d]: prefix must look like /uploads/", i)
+		}
+		if !strings.HasSuffix(d.Prefix, "/") {
+			d.Prefix += "/"
+		}
+		if d.Dir == "" {
+			return fmt.Errorf("static_dirs[%d]: dir is required", i)
+		}
+		if st, err := os.Stat(d.Dir); err != nil || !st.IsDir() {
+			return fmt.Errorf("static_dirs[%d]: %q is not a folder", i, d.Dir)
+		}
+		if d.MaxAge.Duration < 0 {
+			return fmt.Errorf("static_dirs[%d]: max_age must not be negative", i)
+		}
+		if d.MaxAge.Duration == 0 {
+			d.MaxAge.Duration = 365 * 24 * time.Hour
+		}
+		for j, h := range d.Hosts {
+			d.Hosts[j] = strings.ToLower(strings.TrimSpace(h))
+		}
+	}
+	return nil
+}
+
+func normalizeCrowdSec(cs *CrowdSecConfig) error {
+	if cs.LAPIURL == "" && cs.AppSecURL == "" {
+		return nil
+	}
+	for _, u := range []string{cs.LAPIURL, cs.AppSecURL} {
+		if u == "" {
+			continue
+		}
+		if p, err := url.Parse(u); err != nil || (p.Scheme != "http" && p.Scheme != "https") || p.Host == "" {
+			return fmt.Errorf("crowdsec: %q must be an http(s) URL", u)
+		}
+	}
+	if cs.APIKey == "" {
+		return fmt.Errorf("crowdsec.api_key is required (cscli bouncers add edgecache)")
+	}
+	if cs.Interval.Duration < time.Second {
+		cs.Interval.Duration = 10 * time.Second
+	}
+	switch cs.AppSecMode = strings.ToLower(cs.AppSecMode); cs.AppSecMode {
+	case "":
+		cs.AppSecMode = "origin"
+	case "origin", "all":
+	default:
+		return fmt.Errorf("crowdsec.appsec_mode must be origin or all")
+	}
+	if cs.AppSecTimeout.Duration <= 0 {
+		cs.AppSecTimeout.Duration = time.Second
+	}
+	if cs.AppSecMaxBodyKB <= 0 {
+		cs.AppSecMaxBodyKB = 64
 	}
 	return nil
 }

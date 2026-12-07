@@ -6,7 +6,7 @@ stored; every request goes to the app, after the firewall has checked it.
 
 ```yaml
   edgecache:
-    image: ghcr.io/comfuzio/edgecache:0.3
+    image: ghcr.io/comfuzio/edgecache:0.4
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]

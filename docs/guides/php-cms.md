@@ -18,7 +18,7 @@ Use it whenever you're not sure.
 
 ```yaml
   edgecache:
-    image: ghcr.io/comfuzio/edgecache:0.3
+    image: ghcr.io/comfuzio/edgecache:0.4
     environment:
       EC_ORIGIN: http://app
       EC_SITE_HOST: example.com

@@ -15,7 +15,7 @@ services:
     volumes: ["./public:/usr/share/nginx/html:ro"]
 
   edgecache:
-    image: ghcr.io/comfuzio/edgecache:0.3
+    image: ghcr.io/comfuzio/edgecache:0.4
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]

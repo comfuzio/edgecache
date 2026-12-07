@@ -56,7 +56,7 @@ ones. The symptom: `MISS` on pages the warmer just fetched. The fix: trust the p
 ```yaml
 services:
   edgecache:
-    image: ghcr.io/comfuzio/edgecache:0.3.0   # pin a version in production
+    image: ghcr.io/comfuzio/edgecache:0.4.0   # pin a version in production
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]

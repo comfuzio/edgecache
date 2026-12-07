@@ -38,6 +38,8 @@ func (p *site) bypassReason(r *http.Request) string {
 		return "range"
 	case r.Header.Get("Upgrade") != "":
 		return "upgrade"
+	case strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream"):
+		return "stream" // Server-Sent Events: live and per visitor
 	}
 	lp := strings.ToLower(r.URL.Path)
 	for _, b := range p.bypassPaths {
@@ -46,6 +48,9 @@ func (p *site) bypassReason(r *http.Request) string {
 		}
 	}
 	for _, c := range r.Cookies() {
+		if p.isVaryCookie(c.Name) {
+			continue // part of the cache key, not a reason to skip the cache
+		}
 		name := strings.ToLower(c.Name)
 		for _, s := range p.sessionCookies {
 			if strings.Contains(name, s) {
@@ -121,6 +126,13 @@ func ignored(name string, patterns []string) bool {
 // responsePolicy decides whether an origin response may be shared from the
 // cache, and for how long. Never cached, whatever the mode: Set-Cookie,
 // private, no-store, Vary on anything but Accept-Encoding.
+//
+// The shared-cache lifetime can be set apart from the browser's, in this
+// order: Surrogate-Control max-age, X-Accel-Expires (nginx), s-maxage. Any
+// of them wins over max-age, no-cache and must-revalidate, which are then
+// left for browsers: "Cache-Control: public, max-age=0, must-revalidate" with
+// "X-Accel-Expires: 60" keeps the page here for 60 s while browsers always
+// revalidate.
 func responsePolicy(cfg *config.CacheConfig, resp *http.Response, pathQuery string) (bool, time.Duration) {
 	if !cacheableStatus[resp.StatusCode] {
 		return false, 0
@@ -131,9 +143,15 @@ func responsePolicy(cfg *config.CacheConfig, resp *http.Response, pathQuery stri
 	for _, v := range resp.Header.Values("Vary") {
 		for _, tok := range strings.Split(v, ",") {
 			tok = strings.ToLower(strings.TrimSpace(tok))
-			if tok != "" && tok != "accept-encoding" {
-				return false, 0
+			if tok == "" || tok == "accept-encoding" {
+				continue
 			}
+			// Vary: Cookie is safe when the key holds the only cookies the
+			// origin ever sees from us (cache.vary_cookies).
+			if tok == "cookie" && len(cfg.VaryCookies) > 0 {
+				continue
+			}
+			return false, 0
 		}
 	}
 	cc := parseCacheControl(resp.Header.Get("Cache-Control"))
@@ -144,19 +162,21 @@ func responsePolicy(cfg *config.CacheConfig, resp *http.Response, pathQuery stri
 		return false, 0
 	}
 
-	var ttl time.Duration
-	explicit := false
-	if v, ok := cc["s-maxage"]; ok {
-		ttl, explicit = seconds(v), true
-	} else if v, ok := cc["max-age"]; ok {
-		ttl, explicit = seconds(v), true
+	ttl, explicit, store := edgeTTL(resp.Header, cc, time.Now())
+	if !store {
+		return false, 0
 	}
-	_, noCache := cc["no-cache"]
-	if noCache || (explicit && ttl <= 0) {
-		if !cfg.Aggressive {
-			return false, 0
+	if !explicit {
+		if v, ok := cc["max-age"]; ok {
+			ttl, explicit = seconds(v), true
 		}
-		explicit = false
+		_, noCache := cc["no-cache"]
+		if noCache || (explicit && ttl <= 0) {
+			if !cfg.Aggressive {
+				return false, 0
+			}
+			explicit = false
+		}
 	}
 	if !explicit {
 		ttl = cfg.DefaultTTL.Duration
@@ -168,6 +188,49 @@ func responsePolicy(cfg *config.CacheConfig, resp *http.Response, pathQuery stri
 		ttl = min(ttl, cfg.NegativeTTL.Duration)
 	}
 	return ttl > 0, ttl
+}
+
+// edgeTTL reads the shared-cache lifetime the origin set apart from the
+// browser one. explicit is false when none is given; store is false when the
+// origin forbids shared caching (Surrogate-Control: no-store,
+// X-Accel-Expires: 0).
+func edgeTTL(h http.Header, cc map[string]string, now time.Time) (ttl time.Duration, explicit, store bool) {
+	if v := h.Get("Surrogate-Control"); v != "" {
+		sc := parseCacheControl(v)
+		if _, ok := sc["no-store"]; ok {
+			return 0, true, false
+		}
+		if v, ok := sc["max-age"]; ok {
+			ttl = seconds(v)
+			return ttl, true, ttl > 0
+		}
+	}
+	if v := strings.TrimSpace(h.Get("X-Accel-Expires")); v != "" {
+		if at, ok := strings.CutPrefix(v, "@"); ok {
+			if n, err := strconv.ParseInt(at, 10, 64); err == nil {
+				ttl = time.Unix(n, 0).Sub(now)
+				return ttl, true, ttl > 0
+			}
+		} else if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
+			ttl = time.Duration(n) * time.Second
+			return ttl, true, ttl > 0
+		}
+	}
+	if v, ok := cc["s-maxage"]; ok {
+		if ttl = seconds(v); ttl > 0 {
+			return ttl, true, true
+		}
+	}
+	return 0, false, true
+}
+
+// edgeOnlyHeaders are instructions for this cache, not for browsers.
+var edgeOnlyHeaders = []string{"X-Accel-Expires", "Surrogate-Control", "X-Accel-Buffering", "X-Accel-Limit-Rate", "X-Accel-Charset"}
+
+func stripEdgeHeaders(h http.Header) {
+	for _, k := range edgeOnlyHeaders {
+		h.Del(k)
+	}
 }
 
 func isStatic(pathQuery, contentType string) bool {

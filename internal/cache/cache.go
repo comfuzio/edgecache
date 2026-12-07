@@ -23,6 +23,9 @@ type Entry struct {
 	Scheme    string
 	Host      string
 	PathQuery string
+	// Variant is the Cookie header (vary cookies only) the page was fetched
+	// with, or "" for the default version.
+	Variant string
 
 	Status int
 	Header http.Header
@@ -45,7 +48,7 @@ func (e *Entry) Size() int64        { return e.size }
 func (e *Entry) TTL() time.Duration { return e.FreshUntil.Sub(e.StoredAt) }
 
 func computeSize(e *Entry) int64 {
-	n := len(e.Body) + len(e.Gzip) + len(e.Key) + len(e.PathQuery) + len(e.Host) + len(e.ETag) + 256
+	n := len(e.Body) + len(e.Gzip) + len(e.Key) + len(e.PathQuery) + len(e.Host) + len(e.Variant) + len(e.ETag) + 256
 	for k, vs := range e.Header {
 		n += len(k) + 16
 		for _, v := range vs {
